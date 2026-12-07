@@ -7,6 +7,7 @@ from models.options import Options
 from core.enums import ScraperSource, ArtworkIDPrefix
 from core.constants import TPDB_RATE_LIMIT_DELAY, KOMETA_OVERLAY_LABEL, DEFAULT_UPLOAD_RETRY_ATTEMPTS, DEFAULT_UPLOAD_RETRY_BACKOFF_SECONDS
 from core.retry import call_with_retry
+from utils.soup_utils import download_image
 from models.artwork_types import AnyArtwork
 
 class PlexUploader:
@@ -73,23 +74,21 @@ class PlexUploader:
                     return f'⚠️ {self.description} | {self.artwork_type} skipped in {self.upload_target.librarySectionTitle} - artwork is for a different title'
                 self.process_overlay_label()
 
-                if self.artwork_id == ArtworkIDPrefix.BACKGROUND.value:
-                    if self.type == "file":
-                        upload_call = lambda: self.upload_target.uploadArt(filepath = self.artwork['path'])
-                    else:
-                        upload_call = lambda: self.upload_target.uploadArt(url = self.artwork["url"])
-
-                elif self.artwork_id == ArtworkIDPrefix.SQUARE_ART.value:
-                    if self.type == "file":
-                        upload_call = lambda: self.upload_target.uploadSquareArt(filepath = self.artwork['path'])
-                    else:
-                        upload_call = lambda: self.upload_target.uploadSquareArt(url = self.artwork["url"])
-
+                if self.type == "file":
+                    image = self.artwork['path']
                 else:
-                    if self.type == "file":
-                        upload_call = lambda: self.upload_target.uploadPoster(filepath = self.artwork['path'])
-                    else:
-                        upload_call = lambda: self.upload_target.uploadPoster(url = self.artwork["url"])
+                    # Download the artwork ourselves and send Plex the bytes, rather than passing
+                    # Plex the URL to fetch. ThePosterDB answers Plex's own fetcher with a
+                    # Cloudflare challenge (a 403, which Plex reports back as a 502), but lets the
+                    # browser session the scrapers use through.
+                    image, _ = call_with_retry(lambda: download_image(self.artwork["url"]), self.retry_attempts, self.retry_backoff)
+
+                if self.artwork_id == ArtworkIDPrefix.BACKGROUND.value:
+                    upload_call = lambda: self.upload_target.uploadArt(filepath = image)
+                elif self.artwork_id == ArtworkIDPrefix.SQUARE_ART.value:
+                    upload_call = lambda: self.upload_target.uploadSquareArt(filepath = image)
+                else:
+                    upload_call = lambda: self.upload_target.uploadPoster(filepath = image)
 
                 # A timeout, dropped connection, or 5xx from Plex is worth trying again; anything
                 # else (a 401, a 404) fails immediately rather than burning the retry budget.

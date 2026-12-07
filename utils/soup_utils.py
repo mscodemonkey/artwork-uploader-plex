@@ -29,6 +29,15 @@ def _session():
     return session
 
 
+def download_image(url) -> bytes:
+    """Download an image through the same session the scrapers use, so it reuses their
+       connection and is sent with their browser headers. Raises the requests exception on a
+       failure, so call_with_retry can tell a transient one from a refusal."""
+    response = _session().get(url, timeout=DEFAULT_GENERIC_TIMEOUT)
+    response.raise_for_status()
+    return response.content
+
+
 # -------------------------------------------------
 # Cook Soup - Implements Beautiful Soup HTML Parser
 # -------------------------------------------------
