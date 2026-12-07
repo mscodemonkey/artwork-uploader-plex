@@ -89,7 +89,7 @@ def test_url_artwork_is_downloaded_and_sent_to_plex_as_bytes(monkeypatch):
 
     result = _uploader(target, _url_artwork()).upload_to_plex()
 
-    assert result.startswith("✅")
+    assert "updated in Movies" in result
     assert downloaded == [ASSET_URL]
     assert target.calls == [("poster", None, IMAGE)]
 
@@ -101,7 +101,7 @@ def test_a_background_is_sent_as_bytes_too(monkeypatch):
 
     result = _uploader(target, _url_artwork(), "Background", "BID:").upload_to_plex()
 
-    assert result.startswith("✅")
+    assert "updated in Movies" in result
     assert target.calls == [("art", None, IMAGE)]
 
 
@@ -116,7 +116,7 @@ def test_an_uploaded_file_is_sent_from_its_path_without_a_download(monkeypatch):
 
     result = _uploader(target, artwork).upload_to_plex()
 
-    assert result.startswith("✅")
+    assert "updated in Movies" in result
     assert target.calls == [("poster", None, "/temp/poster.jpg")]
 
 
@@ -133,7 +133,7 @@ def test_a_refused_download_fails_at_once_and_leaves_plex_alone(monkeypatch):
 
     result = _uploader(target, _url_artwork()).upload_to_plex()
 
-    assert result.startswith("❌")
+    assert "Failed to update Poster in Movies" in result
     assert "403" in result
     assert len(attempts) == 1
     assert target.calls == []
@@ -155,7 +155,7 @@ def test_a_download_that_times_out_is_tried_again(monkeypatch):
 
     result = _uploader(target, _url_artwork()).upload_to_plex()
 
-    assert result.startswith("✅")
+    assert "updated in Movies" in result
     assert len(attempts) == 3
     assert target.calls == [("poster", None, IMAGE)]
 
