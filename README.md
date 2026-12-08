@@ -19,7 +19,7 @@
 
 ---
 
-Artwork Uploader takes a poster set URL (or a downloaded Zip file) from [ThePosterDB](https://theposterdb.com) or [MediUX](https://mediux.pro) and applies the artwork to the matching movies, shows, seasons, episodes and collections in your Plex libraries. Alternatively, it can save the assets locally alongside your media files following the Plex local assets convention or to a Kometa asset directory for processing, overlaying and applying by Kometa. Run it from the web UI, the command line, or on a schedule, and let it keep your libraries beautiful while you sleep.
+Artwork Uploader takes a poster set URL (or a downloaded Zip file) from [ThePosterDB](https://theposterdb.com) or [MediUX](https://mediux.io) and applies the artwork to the matching movies, shows, seasons, episodes and collections in your Plex libraries. Alternatively, it can save the assets locally alongside your media files following the Plex local assets convention or to a Kometa asset directory for processing, overlaying and applying by Kometa. Run it from the web UI, the command line, or on a schedule, and let it keep your libraries beautiful while you sleep.
 
 It started life as a fork of Brian Brown's [plex-poster-set-helper](https://github.com/bbrown430/plex-poster-set-helper) and has grown into a full application with a web UI, a scheduler, artwork tracking, Sonarr/Radarr webhooks, support for Plex local media assets and Kometa integration.
 
@@ -48,7 +48,8 @@ It started life as a fork of Brian Brown's [plex-poster-set-helper](https://gith
 # Features
 
 **Artwork sources**
-- Scrape sets and boxsets from ThePosterDB and MediUX by URL.
+- Scrape sets and user pages from ThePosterDB from a given URL.
+- Feth set and boxset artwork from MediUX by URL using its public API.
 - Upload the Zip files you download from either site, including the odd misnamed file from MediUX. This also keeps ThePosterDB happy that we're not breaking their terms of service by scraping.
 - Grab additional sets and additional posters from the same ThePosterDB page, useful for big sets like the Marvel or Disney movies. Scraping is against ThePosterDB's terms of service, so we encourage you to log in, download the Zip and upload it with this tool instead. Once an API is available we'll switch over ASAP.
 
@@ -240,10 +241,10 @@ It's fully responsive, so it works just as well from your phone. See [Screenshot
 Point it at a single set or boxset:
 
 ```bash
-python artwork_uploader.py https://mediux.pro/sets/9242
+python artwork_uploader.py https://mediux.io/sets/9242
 
 # Or a boxset (a collection of multiple sets)
-python artwork_uploader.py https://mediux.pro/boxsets/1153
+python artwork_uploader.py https://mediux.io/boxsets/1153
 ```
 
 Depending on your environment you may need `python3` instead of `python`.
