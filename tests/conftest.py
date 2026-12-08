@@ -19,6 +19,14 @@ import web_routes
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
+
+@pytest.fixture(autouse=True)
+def _no_artwork_downloads(monkeypatch):
+    # PlexUploader downloads URL artwork before sending it to Plex. No test should reach
+    # ThePosterDB or MediUX for that, so the download hands back the URL in place of the image
+    # bytes, and a fake Plex item that records what it was sent still records the URL.
+    monkeypatch.setattr("plex.plex_uploader.download_image", lambda url: url)
+
 CONFIG_DEFAULTS = {
     "auth_enabled": False,
     "auth_username": "",
