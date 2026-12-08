@@ -1202,8 +1202,8 @@ function processAndSortUrls(inputText, newTitle, newAuthor, newUrl) {
         titleMap[currentTitle].push(line);
       } else {
         // Standalone URL
-        if (line.includes('mediux.pro')) {
-          mediUXUrls.push(line);
+        if (line.includes('mediux.pro') || line.includes('mediux.io')) {
+          mediUXUrls.push(line.replaceAll('mediux.pro', 'mediux.io'));
         } else if (line.includes('theposterdb.com')) {
           thePosterDBUrls.push(line);
         }

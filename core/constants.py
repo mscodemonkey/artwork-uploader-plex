@@ -126,8 +126,8 @@ WEBHOOK_RETRY_DELAYS = [20, 60, 180, 600]  # seconds; retries while the imported
 
 # MediUX configuration
 MEDIUX_BASE_URL = "https://mediux.pro"
-MEDIUX_API_BASE_URL = "https://api.mediux.pro/assets/"
-MEDIUX_QUALITY_SUFFIX = "&w=3840&q=80"
+MEDIUX_API_BASE_URL = "https://api.mediux.io"
+MEDIUX_IMG_BASE_URL = "https://img.mediux.io/assets/original"
 
 # Kometa integration
 KOMETA_OVERLAY_LABEL = "Overlay"
@@ -206,6 +206,7 @@ DEFAULT_NOTIFICATION_EVENTS = [
 # RunHistory URL source and type maps for RunHistory UI
 URL_SOURCE_MAP = {
     "mediux.pro": "MediUX",
+    "mediux.io": "MediUX",
     "theposterdb.com": "TPDb"
 }
 URL_TYPE_MAP = {

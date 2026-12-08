@@ -176,6 +176,7 @@ def parse_url_and_options(line):
 
     # The first part should be a valid URL, raise exception otherwise
     url = parts[0].strip()
+    url = url.replace("mediux.pro", "mediux.io").lower()
     if not validators.url(url):
         raise InvalidUrl(url)
 
