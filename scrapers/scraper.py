@@ -47,7 +47,7 @@ class Scraper:
         host = parsed_url.hostname
         if host == "theposterdb.com":
             self.source = ScraperSource.THEPOSTERDB.value
-        elif host == "mediux.pro" and ("/sets/" in url or "/boxsets/" in url):
+        elif host == "mediux.io" and ("/sets/" in url or "/boxsets/" in url):
             self.source = ScraperSource.MEDIUX.value
         elif ".html" in url:
             self.source = "html"

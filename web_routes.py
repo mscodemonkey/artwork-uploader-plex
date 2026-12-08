@@ -704,7 +704,7 @@ def setup_socket_handlers(
         for run in all_runs:
             if not run_type or run_type and run.get("run_type") == run_type:
                 runs.append(run)
-                label = run.get("label", "")
+                label = run.get("label", "").replace("mediux.pro", "mediux.io")
                 timestamp = run.get("started_at", "")
                 onclick = f"""onclick="deleteRun('{timestamp}', '{escape_js_attr(label)}')" """
                 if label and "https" in label:

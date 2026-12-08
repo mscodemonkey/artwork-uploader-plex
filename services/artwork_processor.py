@@ -53,7 +53,6 @@ class ArtworkProcessor:
             PlexConnectorException: If Plex connection fails
             ScraperException: If scraping fails
         """
-        kometa_auto_run = globals.config.kometa_auto_run and not options.temp
 
         # Check Plex connection
         try:
