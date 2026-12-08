@@ -7,8 +7,8 @@ literal word "Collection" raised:
 because collection artwork was mis-routed into the movie branch (which references
 `year`, only set for individual-movie artwork).
 
-Also covers the bug where a collection set including artwork for a movie outside
-the collection raised KeyError and abandoned the whole set.
+Also covers graceful handling when a collection set contains incomplete movie
+entries without losing the rest of the set.
 """
 
 from unittest.mock import patch
@@ -35,19 +35,33 @@ def _make_scraper():
     return scraper
 
 
-def _collection_poster_set(collection_name):
-    """A minimal MediUX set payload consisting of a single collection poster."""
-    file_entry = {
-        "movie_id": None,
-        "collection_id": {"id": 1},
-        "show_id": None,
-        "show_id_backdrop": None,
-        "episode_id": None,
-        "season_id": None,
-        "id": "img123",
-        "fileType": "poster",
+def _asset(image_id, extension="jpg"):
+    return {
+        "id": image_id,
+        "extension": extension,
+        "language": "en",
+        "width": 1000,
+        "height": 1500,
     }
-    return {"files": [file_entry], "collection": {"collection_name": collection_name}}
+
+
+def _collection_poster_set(collection_name):
+    """A minimal MediUX collectionSet payload consisting of a single collection poster."""
+    return {
+        "kind": "collectionSet",
+        "id": 1,
+        "title": "Set #1",
+        "collection": {
+            "id": 1,
+            "title": collection_name,
+            "year": 1962,
+            "poster": _asset("img123"),
+            "backdrop": None,
+            "logo": None,
+            "squareArt": None,
+            "movies": [],
+        },
+    }
 
 
 @pytest.mark.unit
@@ -68,51 +82,60 @@ def test_collection_with_word_collection_in_name_still_works():
     assert scraper.collection_artwork[0]["title"] == "James Bond Collection"
 
 
-def _movie_poster(image_id, movie_id):
+def _collection_set_with_mixed_movies():
+    """A collection of two movies with posters plus one entry without artwork."""
     return {
-        "movie_id": {"id": movie_id},
-        "collection_id": None,
-        "show_id": None,
-        "show_id_backdrop": None,
-        "episode_id": None,
-        "season_id": None,
-        "id": image_id,
-        "fileType": "poster",
-    }
-
-
-def _collection_set_with_orphan_movie():
-    """A collection of two movies, plus artwork for a third movie outside it."""
-    files = [
-        {
-            "movie_id": None,
-            "collection_id": {"id": 1},
-            "show_id": None,
-            "show_id_backdrop": None,
-            "episode_id": None,
-            "season_id": None,
-            "id": "img-collection",
-            "fileType": "poster",
+        "kind": "collectionSet",
+        "id": 2,
+        "title": "Set #2",
+        "collection": {
+            "id": 1,
+            "title": "Example Collection",
+            "year": 1994,
+            "poster": _asset("img-collection"),
+            "backdrop": None,
+            "logo": None,
+            "squareArt": None,
+            "movies": [
+                {
+                    "id": 101,
+                    "title": "First Movie",
+                    "year": 1994,
+                    "poster": _asset("img-first"),
+                    "backdrop": None,
+                    "logo": None,
+                    "squareArt": None,
+                    "thumb": None,
+                },
+                {
+                    "id": 999,
+                    "title": "Movie Without Artwork",
+                    "year": 1994,
+                    "poster": None,
+                    "backdrop": None,
+                    "logo": None,
+                    "squareArt": None,
+                    "thumb": None,
+                },
+                {
+                    "id": 102,
+                    "title": "Second Movie",
+                    "year": 1995,
+                    "poster": _asset("img-second"),
+                    "backdrop": None,
+                    "logo": None,
+                    "squareArt": None,
+                    "thumb": None,
+                },
+            ],
         },
-        _movie_poster("img-first", "101"),
-        _movie_poster("img-orphan", "999"),  # not in the collection's movie list
-        _movie_poster("img-second", "102"),
-    ]
-    collection = {
-        "collection_name": "Example Collection",
-        "movies": [
-            {"id": "101", "title": "First Movie", "release_date": "1994-02-04"},
-            {"id": "102", "title": "Second Movie", "release_date": "1995-11-10"},
-        ],
     }
-    return {"files": files, "collection": collection}
 
 
 @pytest.mark.unit
-def test_movie_outside_collection_is_skipped_without_losing_the_set():
-    # Regression: this used to raise KeyError('999') and lose every asset in the set.
+def test_movie_without_artwork_in_collection_is_skipped_without_losing_the_set():
     scraper = _make_scraper()
-    scraper._process_set(_collection_set_with_orphan_movie())
+    scraper._process_set(_collection_set_with_mixed_movies())
     assert [a["title"] for a in scraper.movie_artwork] == ["First Movie", "Second Movie"]
     assert len(scraper.collection_artwork) == 1
-    assert scraper.errored == 1
+    assert scraper.errored == 0
