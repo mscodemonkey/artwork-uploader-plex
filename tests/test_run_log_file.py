@@ -10,6 +10,7 @@ file across the hop.
 
 import os
 import threading
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -42,11 +43,14 @@ def no_log_on_the_test_thread():
 
 
 def _record(history, run_type, label):
+    # Dated from now: the history prunes runs older than RUN_HISTORY_MAX_AGE_DAYS on save,
+    # so a fixed date drops out of it, and these tests fail, once that many days pass.
+    started_at = datetime.now(timezone.utc)
     history.add_run(
         run_type=run_type,
         label=label,
-        started_at="2026-09-05T00:00:00+00:00",
-        ended_at="2026-09-05T00:01:00+00:00",
+        started_at=started_at.isoformat(),
+        ended_at=(started_at + timedelta(minutes=1)).isoformat(),
         trigger="manual",
         outcome="success",
     )
