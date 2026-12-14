@@ -91,9 +91,9 @@ def test_cancel_scrape_breaks_crawl_and_blocks_partial_upload():
         mock_scraper.total = 3
         mock_scraper.skipped = 0
         mock_scraper.errored = 0
-        mock_scraper.collection_artwork = [{"title": "Collection 1"}]
-        mock_scraper.movie_artwork = [{"title": "Movie 1"}]
-        mock_scraper.tv_artwork = [{"title": "Show 1"}]
+        mock_scraper.collection_artwork = {("Collection 1", "Some Author", "theposterdb"): [{"title": "Collection 1"}]}
+        mock_scraper.movie_artwork = {("Movie 1", 2020, 1001, "Some Author", "theposterdb"): [{"title": "Movie 1"}]}
+        mock_scraper.tv_artwork = {("Show 1", 2021, 2001, "Some Author", "theposterdb"): [{"title": "Show 1"}]}
 
         mock_upload_processor = MagicMock()
         mock_upload_processor.process_collection_artwork.return_value = []
@@ -111,7 +111,7 @@ def test_cancel_scrape_breaks_crawl_and_blocks_partial_upload():
             patch("services.artwork_processor.Scraper", return_value=mock_scraper),
             patch("services.artwork_processor.UploadProcessor", return_value=mock_upload_processor),
         ):
-            processor.scrape_and_process(url="https://theposterdb.com/user/someuser", bulk=False, options=Options())
+            processor.scrape_and_process(url="https://theposterdb.com/user/someuser", options=Options())
 
         mock_upload_processor.process_collection_artwork.assert_not_called()
         mock_upload_processor.process_movie_artwork.assert_not_called()
@@ -224,9 +224,9 @@ def test_single_url_cancel_emits_stopped_status():
         mock_scraper.total = 3
         mock_scraper.skipped = 0
         mock_scraper.errored = 0
-        mock_scraper.collection_artwork = []
-        mock_scraper.movie_artwork = [{"title": "Movie 1"}]
-        mock_scraper.tv_artwork = []
+        mock_scraper.collection_artwork = {}
+        mock_scraper.movie_artwork = {("Movie 1", 2020, 1001, "Some Author", "theposterdb"): [{"title": "Movie 1"}]}
+        mock_scraper.tv_artwork = {}
 
         processor = ArtworkProcessor(plex=MagicMock(), callbacks=callbacks)
 
@@ -239,7 +239,7 @@ def test_single_url_cancel_emits_stopped_status():
             patch("services.artwork_processor.Scraper", return_value=mock_scraper),
             patch("services.artwork_processor.UploadProcessor", return_value=MagicMock()),
         ):
-            processor.scrape_and_process(url="https://theposterdb.com/set/123", bulk=False, options=Options())
+            processor.scrape_and_process(url="https://theposterdb.com/set/123", options=Options())
 
         assert statuses, "a cancelled single-URL scrape must emit a status toast"
         message, color = statuses[-1]

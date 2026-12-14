@@ -7,7 +7,7 @@ from core.enums import ScraperSource
 from scrapers.theposterdb_scraper import ThePosterDBScraper
 from scrapers.mediux_scraper import MediuxScraper
 from utils.notifications import debug_me
-from models.artwork_types import MovieArtworkList, TVArtworkList, CollectionArtworkList
+from models.artwork_types import MovieArtworkDict, TVArtworkDict, CollectionArtworkDict
 
 class Scraper:
 
@@ -29,9 +29,9 @@ class Scraper:
         self.url: str = url
         self.options: Options = Options()
         self.callbacks: Optional[ProcessingCallbacks] = callbacks
-        self.movie_artwork: MovieArtworkList = []
-        self.tv_artwork: TVArtworkList = []
-        self.collection_artwork: CollectionArtworkList = []
+        self.movie_artwork: MovieArtworkDict = {}
+        self.tv_artwork: TVArtworkDict = {}
+        self.collection_artwork: CollectionArtworkDict = {}
         self.source: Optional[str] = None
         self.title: Optional[str] = None
         self.author: Optional[str] = None

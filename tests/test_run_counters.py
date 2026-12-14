@@ -119,7 +119,7 @@ def _counter_field_names():
     """Read the counters off the class rather than listing them here, so one added later
     is covered without anybody remembering to update this test."""
     return [field.name for field in dataclasses.fields(ProcessingCallbacks)
-            if not field.name.startswith("on_")]
+            if not field.name.startswith("on_") and field.name != "bulk_label"]
 
 
 def _callbacks_built_by(start_the_run, tmp_path):

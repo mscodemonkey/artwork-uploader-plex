@@ -28,7 +28,9 @@ def test_scraper_wrapper_carries_artist_assets_from_theposterdb(monkeypatch):
         def __init__(self, url, callbacks):
             self.title = self.author = None
             self.artist_assets = {"abc": 123}
-            self.movie_artwork = self.tv_artwork = self.collection_artwork = []
+            self.movie_artwork = {}
+            self.tv_artwork = {}
+            self.collection_artwork = {}
             self.skipped = self.exclusions = self.filtered = self.errored = self.total = 0
 
         def set_options(self, options):
@@ -50,7 +52,9 @@ def test_scraper_wrapper_carries_artist_assets_from_theposterdb(monkeypatch):
 def test_processor_prefers_the_scrapers_map_over_the_fallback():
     class _Scraper:
         artist_assets = {"from": "index"}
-        movie_artwork = tv_artwork = collection_artwork = []
+        movie_artwork = {}
+        tv_artwork = {}
+        collection_artwork = {}
 
     chosen = _Scraper().artist_assets if getattr(_Scraper, "artist_assets", None) is not None \
         else ArtworkProcessor._artist_assets_from_scrape(_Scraper())
@@ -60,9 +64,21 @@ def test_processor_prefers_the_scrapers_map_over_the_fallback():
 def test_fallback_map_is_built_from_collected_artwork():
     class _Scraper:
         artist_assets = None
-        movie_artwork = [{"id": 100, "url": f"{ASSETS}/100&_cb=9"}]
-        tv_artwork = [{"id": 200, "url": f"{ASSETS}/200"}]
-        collection_artwork = [{"id": "notanumber", "url": f"{ASSETS}/x"}]
+        movie_artwork = {
+            ("Movie One", 2020, 1001, "someone", "theposterdb"): [
+                {"id": 100, "url": f"{ASSETS}/100&_cb=9"}
+            ]
+        }
+        tv_artwork = {
+            ("Show One", 2021, 2001, "someone", "theposterdb"): [
+                {"id": 200, "url": f"{ASSETS}/200"}
+            ]
+        }
+        collection_artwork = {
+            ("Collection One", "someone", "theposterdb"): [
+                {"id": "notanumber", "url": f"{ASSETS}/x"}
+            ]
+        }
 
     mapping = ArtworkProcessor._artist_assets_from_scrape(_Scraper())
 

@@ -205,7 +205,12 @@ def test_hydrate_from_cache_uses_the_processor_file_type_key(tmp_path):
     scraper.config.tpdb_filters = ["movie_poster", "show_cover", "season_cover", "collection_poster"]
     scraper._hydrate_from_cache(index, "someone")
 
-    produced = scraper.movie_artwork + scraper.tv_artwork
+    produced = [
+        artwork
+        for category in (scraper.movie_artwork, scraper.tv_artwork)
+        for assets in category.values()
+        for artwork in assets
+    ]
     assert produced, "hydrate produced no artwork - fixture/filter setup is wrong"
     for artwork in produced:
         assert "file_type" in artwork, f"hydrated artwork missing file_type: {artwork}"

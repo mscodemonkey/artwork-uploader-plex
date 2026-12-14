@@ -204,9 +204,16 @@ class WebhookService:
         with self._lock:
             self._inflight.discard(key)
 
-    def _attempt(self, event: WebhookEvent, key, started_at: str, tally: ProcessingCallbacks,
-                 attempt: int = 0, artwork: Optional[List[dict]] = None,
-                 log_file: Optional[str] = None) -> None:
+    def _attempt(
+            self,
+            event: WebhookEvent,
+            key,
+            started_at: str,
+            tally: ProcessingCallbacks,
+            attempt: int = 0,
+            artwork: Optional[dict[Tuple, dict]] = None,
+            log_file: Optional[str] = None
+        ) -> None:
         _debug(f"Processing webhook event with key {key}, attempt #{attempt+1}")
         # UploadProcessor pulls in the processors -> plex chain; import it here so the services
         # package does not drag that in at start-up (mirrors the app's own lazy-import pattern).
@@ -268,23 +275,23 @@ class WebhookService:
             # artists from its own configured list rather than from the scrape, so letting it replace
             # a locked field would re-sort artwork nobody asked it to touch.
             processor.allow_artist_updates = False
-            pending = []
-            for item in artwork:
+            pending: dict[Tuple, list[dict]] = {}
+            for item_key, artwork_list in artwork.items():
                 try:
-                    _debug(f"Processing webhook item {item}")
+                    _debug(f"Processing webhook item {item_key}")
                     if event.kind == "movie":
-                        processor.process_movie_artwork(item)
+                        processor.process_movie_artwork(item_key, artwork_list)
                     else:
-                        processor.process_tv_artwork(item)
+                        processor.process_tv_artwork(item_key, artwork_list)
                     # A season/episode whose show is in Plex but which Plex has not scanned in yet
                     # comes back as a "not available" result rather than an exception; treat that
                     # the same as not-found so it retries once Plex catches up.
                     if tally.unavailable_counter[0] > 0:
                         tally.unavailable_counter[0] = 0
-                        pending.append(item)
+                        pending = artwork
 
                 except (MovieNotFound, ShowNotFound):
-                    pending.append(item)          # not in Plex yet, retry it
+                    pending = artwork          # not in Plex yet, retry it
                 except Exception as error:
                     tally.failed(1)
                     _log(f"❌ Webhook • {event.label} | {error}")
@@ -301,7 +308,7 @@ class WebhookService:
                 _log(f"⚠️ Webhook • {event.label} | Item has not appeared in Plex, leaving it for the next scheduled run")
                 # Artwork still pending when the ladder runs out never got applied, so it counts
                 # against the run the same way an upload that exhausted its retries does.
-                tally.failed(len(pending))
+                tally.failed(sum(len(items) for items in pending.values()))
             if not tally.failed_counter[0]:
                 outcome = RunOutcome.SUCCESS.value
             elif tally.success_counter[0]:
@@ -462,25 +469,31 @@ class WebhookService:
             return []
         index = AssetIndex()
         cache_buster = f"&_cb={int(time.time())}"
-        artwork: List[dict] = []
+        artwork: dict[Tuple, dict] = {}
         if event.kind == "movie":
             row = index.lookup(user_keys, event.title, event.year, [FileType.MOVIE_POSTER.value])
             if row:
+                movie_key = (row["title"], row["year"], None, row["author"], ScraperSource.THEPOSTERDB.value)
                 poster = self._artwork_dict(row, cache_buster, FileType.MOVIE_POSTER.value)
                 if event.media_folder:
                     # An edition in its own folder is a second Plex item with the same title, year
                     # and TMDb ID. The imported path tells the lookup which item the event is about.
                     poster["media_folder"] = event.media_folder
                     poster["media_file"] = event.media_file
-                artwork.append(poster)
+                artwork.setdefault(movie_key, []).append(poster)
+                # artwork.append(poster)
         else:
+            show_key = None
             row = index.lookup(user_keys, event.title, event.year, [FileType.SHOW_COVER.value])
             if row:
-                artwork.append(self._artwork_dict(row, cache_buster, FileType.SHOW_COVER.value))
+                show_key = (row["title"], row["year"], None, row["author"], ScraperSource.THEPOSTERDB.value)
+                artwork.setdefault(show_key, []).append(self._artwork_dict(row, cache_buster, FileType.SHOW_COVER.value))
             for season in sorted(event.seasons):
                 season_row = index.lookup(user_keys, event.title, event.year, [FileType.SEASON_COVER.value], season=season)
                 if season_row:
-                    artwork.append(self._artwork_dict(season_row, cache_buster, FileType.SEASON_COVER.value, season))
+                    if show_key is None:
+                        show_key = (season_row["title"], season_row["year"], None, season_row["author"], ScraperSource.THEPOSTERDB.value)
+                    artwork.setdefault(show_key, []).append(self._artwork_dict(season_row, cache_buster, FileType.SEASON_COVER.value, season))
         return artwork
 
     @staticmethod
@@ -491,12 +504,7 @@ class WebhookService:
            processor reads to resolve the Plex label prefix; 'type' leaves it unresolved and the
            uploader crashes on None + md5."""
         artwork = {
-            "title": row["title"],
-            "author": row["author"],
-            "tmdb_id": None,
             "url": f"{row['url']}{cache_buster}",
-            "year": row["year"],
-            "source": ScraperSource.THEPOSTERDB.value,
             "id": str(row["asset_id"]),
             "file_type": artwork_type,
         }

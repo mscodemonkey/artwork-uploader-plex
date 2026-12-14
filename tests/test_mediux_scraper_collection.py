@@ -70,8 +70,10 @@ def test_collection_without_word_collection_in_name_does_not_crash():
     scraper = _make_scraper()
     scraper._process_set(_collection_poster_set("James Bond"))
     assert len(scraper.collection_artwork) == 1
-    assert scraper.collection_artwork[0]["title"] == "James Bond"
-    assert scraper.collection_artwork[0]["file_type"] == "collection_poster"
+    (key, assets), = scraper.collection_artwork.items()
+    assert key[0] == "James Bond"
+    assert len(assets) == 1
+    assert assets[0]["file_type"] == "collection_poster"
 
 
 @pytest.mark.unit
@@ -79,7 +81,8 @@ def test_collection_with_word_collection_in_name_still_works():
     scraper = _make_scraper()
     scraper._process_set(_collection_poster_set("James Bond Collection"))
     assert len(scraper.collection_artwork) == 1
-    assert scraper.collection_artwork[0]["title"] == "James Bond Collection"
+    (key, _assets), = scraper.collection_artwork.items()
+    assert key[0] == "James Bond Collection"
 
 
 def _collection_set_with_mixed_movies():
@@ -136,6 +139,6 @@ def _collection_set_with_mixed_movies():
 def test_movie_without_artwork_in_collection_is_skipped_without_losing_the_set():
     scraper = _make_scraper()
     scraper._process_set(_collection_set_with_mixed_movies())
-    assert [a["title"] for a in scraper.movie_artwork] == ["First Movie", "Second Movie"]
+    assert [key[0] for key in scraper.movie_artwork] == ["First Movie", "Second Movie"]
     assert len(scraper.collection_artwork) == 1
     assert scraper.errored == 0

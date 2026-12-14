@@ -67,6 +67,17 @@ def elapsed_time(seconds: float, precise: bool = False) -> str:
         return f"{m}m {s}s"
     return f"{s}s"
 
+def _plural(counter: int, ending: str = "s") -> str:
+    """
+    Used to pluralize a word after a count, i.e. '3 assets processed' or '1 library updated'
+    Use as part of an f string: f"librar{plural(updated_libraries)}" or f"asset{plural(updated_assets)}"
+    """
+    if counter == 1:
+        if ending == "ies":
+            return 'y'
+        return ''
+    return ending
+
 def parse_string_to_dict(input_string):
     # Remove unnecessary replacements
     input_string = input_string.replace('\\\\\\\"', "")
@@ -175,8 +186,7 @@ def parse_url_and_options(line):
     parts = line.strip().split(" --")
 
     # The first part should be a valid URL, raise exception otherwise
-    url = parts[0].strip()
-    url = url.replace("mediux.pro", "mediux.io").lower()
+    url = parts[0].strip().lower().replace("mediux.pro", "mediux.io")
     if not validators.url(url):
         raise InvalidUrl(url)
 
@@ -208,7 +218,7 @@ def parse_url_and_options(line):
                 try:
                     year = int(year_str)
                 except Exception:
-                    year == None
+                    year = None
                 options.year = year
             # If it's one of these flags it shouldn't have any arguments
             elif flag in ["add-posters", "add-sets", "add-to-bulk", "force", "kometa", "stage", "temp", "skip-locked", "allow-artist-updates", "no-cache"]:

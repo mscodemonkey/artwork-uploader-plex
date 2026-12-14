@@ -40,13 +40,13 @@ def _connector(*sections):
 
 EDITION = _movie(81522, "Alien (1979) {edition-35mm Film Scan}")
 PLAIN = _movie(89650, "Alien (1979)")
-ARTWORK = {"title": "Alien", "year": 1979, "tmdb_id": 348}
+ITEM_KEY = ("Alien", 1979, 348, "artist", "theposterdb")
 
 
 def test_every_edition_in_a_library_is_returned():
     connector = _connector(_Section("Movies", [EDITION, PLAIN]))
 
-    items, libraries = connector.find_in_library("movie", dict(ARTWORK))
+    items, libraries = connector.find_in_library("movie", ITEM_KEY)
 
     assert items == [EDITION, PLAIN]
     assert libraries == ["Movies", "Movies"]
@@ -56,7 +56,7 @@ def test_each_library_contributes_its_own_copies():
     uhd = _movie(90001, "Alien (1979)")
     connector = _connector(_Section("Movies", [EDITION, PLAIN]), _Section("4K Movies", [uhd]))
 
-    items, libraries = connector.find_in_library("movie", dict(ARTWORK))
+    items, libraries = connector.find_in_library("movie", ITEM_KEY)
 
     assert items == [EDITION, PLAIN, uhd]
     assert libraries == ["Movies", "Movies", "4K Movies"]
@@ -65,7 +65,7 @@ def test_each_library_contributes_its_own_copies():
 def test_a_guid_search_that_finds_nothing_keeps_the_item_getguid_found():
     connector = _connector(_Section("Movies", [PLAIN], search_finds=[]))
 
-    items, libraries = connector.find_in_library("movie", dict(ARTWORK))
+    items, libraries = connector.find_in_library("movie", ITEM_KEY)
 
     assert items == [PLAIN]
     assert libraries == ["Movies"]
@@ -73,8 +73,11 @@ def test_a_guid_search_that_finds_nothing_keeps_the_item_getguid_found():
 
 def test_a_known_import_path_still_narrows_to_the_item_holding_it():
     connector = _connector(_Section("Movies", [EDITION, PLAIN]))
-    artwork = dict(ARTWORK, media_folder="Alien (1979)", media_file=("Alien (1979).mkv",))
 
-    items, _ = connector.find_in_library("movie", artwork)
+    items, _ = connector.find_in_library(
+        "movie",
+        ITEM_KEY,
+        media_info=("Alien (1979)", ("Alien (1979).mkv",)),
+    )
 
     assert items == [PLAIN]

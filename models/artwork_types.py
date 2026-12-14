@@ -6,7 +6,7 @@ throughout the application. This provides type safety and IDE support
 for artwork data.
 """
 
-from typing import TypedDict, Optional, Union, Literal
+from typing import TypedDict, Optional, Union, Literal, Dict, Tuple, List
 
 
 class MovieArtwork(TypedDict):
@@ -80,9 +80,12 @@ class UploadedFileArtwork(TypedDict):
 
 
 # Type aliases for common artwork lists
-MovieArtworkList = list[MovieArtwork]
-TVArtworkList = list[TVArtwork]
-CollectionArtworkList = list[CollectionArtwork]
+MovieArtworkList = List[MovieArtwork]
+MovieArtworkDict = Dict[Tuple, MovieArtworkList]
+TVArtworkList = List[TVArtwork]
+TVArtworkDict = Dict[Tuple, TVArtworkList]
+CollectionArtworkList = List[CollectionArtwork]
+CollectionArtworkDict = Dict[Tuple, CollectionArtworkList]
 
 
 # Union type for any artwork

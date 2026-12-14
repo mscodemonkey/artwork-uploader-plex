@@ -19,6 +19,7 @@ class FilterType(str, Enum):
 class MediaType(str, Enum):
     """Media types supported by the application."""
     TV_SHOW = "TV Show"
+    SHOW = "Show"
     MOVIE = "Movie"
     COLLECTION = "Collection"
     PERSON = "Person"
