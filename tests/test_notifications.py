@@ -376,7 +376,7 @@ def test_mid_run_crash_after_processing_is_not_reported_as_failed_to_start():
         assert mock_send_notification.call_args.kwargs["event"] == NotificationEvent.RUN_COMPLETED_WITH_ERRORS.value
         notified_message = mock_send_notification.call_args.args[1]
         assert "failed to start" not in notified_message
-        assert "1 asset(s) processed" in notified_message
+        assert "1 asset processed" in notified_message
     finally:
         globals.plex = None
         globals.config = None
@@ -432,7 +432,7 @@ def test_an_upload_that_exhausted_its_retries_sends_completed_with_errors():
         def fake_send_notification(inst, message, event=None):
             events_sent.append(event)
 
-        def fake_scrape(instance, url, options, bulk, tally=None):
+        def fake_scrape(instance, url, options, bulk=None, tally=None):
             tally.assets(1)
             tally.failed(1)
 

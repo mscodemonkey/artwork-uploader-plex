@@ -35,7 +35,7 @@ from models.instance import Instance
 from utils.notifications import update_log, update_status, notify_web, debug_me, send_notification, log_to_file
 from core.config import Config
 from core.exceptions import ConfigLoadError, PlexConnectorException, ScraperException, InvalidUrl, InvalidFlag
-from utils.utils import is_not_comment, parse_url_and_options, elapsed_time
+from utils.utils import is_not_comment, parse_url_and_options, elapsed_time, _plural
 from models.options import Options
 from plex.plex_connector import PlexConnector
 from core.constants import (
@@ -464,16 +464,13 @@ def process_bulk_import_from_ui(
             if globals.cancel_scrape:
                 break
 
+            tally.set_bulk_context(display_filename, i - 1, len(parsed_urls))
+
             try:
                 scrape_and_upload(
                     instance=instance,
                     url=parsed_line.url,
                     options=parsed_line.options,
-                    bulk={
-                        "title": f"{display_filename} • {i-1} of {len(parsed_urls)}",
-                        "index": i-1,
-                        "total": len(parsed_urls)
-                    },
                     tally=tally
                 )
 
@@ -481,7 +478,7 @@ def process_bulk_import_from_ui(
                 update_log(instance, f"❌ Error processing line: '{parsed_line.url}'")
                 debug_me(f"ScraperException: Failed to scrape URL: {parsed_line.url} | {str(e)}")
                 errors += 1 
-                pass
+                tally.set_bulk_context(display_filename, i, len(parsed_urls))
 
             percent = (i / len(parsed_urls)) * 100
             message = f"{display_filename} • {i} of {len(parsed_urls)}"
@@ -499,17 +496,19 @@ def process_bulk_import_from_ui(
         # handed to the tally rather than counted twice.
         total_errors = tally.errors(errors)
         outcome = tally.outcome(stopped=globals.cancel_scrape, extra_errors=errors)
-
+        lib_count = len(tally.libraries_touched)
+        lib_note = f" across {lib_count} libraries [{', '.join(tally.libraries_touched)}]" if lib_count > 1 else f" in {tally.libraries_touched.pop()}" if lib_count == 1 else ""
+        
         if globals.cancel_scrape:
             message = (
                 "🛑 "
                 + ("Scheduled b" if schedule_id else "B")
                 + f"ulk import of '{display_filename}' stopped by user • "
-                + f"{tally.assets_processed[0]} asset(s) processed • "
+                + f"{tally.assets_processed[0]} asset{_plural(tally.assets_processed[0])} processed • "
                 + (f"{tally.cached_counter[0]} new in cache • " if tally.cached_counter[0] else "")
-                + f"{tally.success_counter[0]} asset(s) updated"
-                + (f" • {tally.locked_counter[0]} asset(s) locked (skipped)" if tally.locked_counter[0] else "")
-                + (f" • {tally.failed_counter[0]} asset(s) failed" if tally.failed_counter[0] else "")
+                + f"{tally.success_counter[0]} asset{_plural(tally.success_counter[0])} updated{lib_note}"
+                + (f" • {tally.locked_counter[0]} asset{_plural(tally.locked_counter[0])} locked (skipped)" if tally.locked_counter[0] else "")
+                + (f" • {tally.failed_counter[0]} asset{_plural(tally.failed_counter[0])} failed" if tally.failed_counter[0] else "")
             )
             update_status(instance, message[2:], color=StatusColor.WARNING.value, sticky=False, spinner=False)
             notify_web(instance, "progress_bar", {"percent": 100, "bar_type": "bulk"})
@@ -520,18 +519,19 @@ def process_bulk_import_from_ui(
                 ("🏁 " if total_errors == 0 else "⚠️ ")
                 + ("Scheduled b" if schedule_id else "B")
                 + f"ulk import of '{display_filename}' completed "
-                + (f"successfully in {elapsed} • " if total_errors == 0 else f"with {total_errors} error(s) in {elapsed}, check logs for details • ")
-                + f"{tally.assets_processed[0]} asset(s) processed • "
+                + (f"successfully in {elapsed} • " if total_errors == 0 else f"with {total_errors} error{_plural(total_errors)} in {elapsed}, check logs for details • ")
+                + f"{tally.assets_processed[0]} asset{_plural(tally.assets_processed[0])} processed • "
                 + (f"{tally.cached_counter[0]} new in cache • " if tally.cached_counter[0] else "")
-                + f"{tally.success_counter[0]} asset(s) updated"
-                + (f" • {tally.locked_counter[0]} asset(s) locked (skipped)" if tally.locked_counter[0] else "")
-                + (f" • {tally.failed_counter[0]} asset(s) failed" if tally.failed_counter[0] else "")
+                + f"{tally.success_counter[0]} asset{_plural(tally.success_counter[0])} updated{lib_note}"
+                + (f" • {tally.locked_counter[0]} asset{_plural(tally.locked_counter[0])} locked (skipped)" if tally.locked_counter[0] else "")
+                + (f" • {tally.failed_counter[0]} asset{_plural(tally.failed_counter[0])} failed" if tally.failed_counter[0] else "")
             )
             update_status(instance, message[2:], color=StatusColor.SUCCESS.value if total_errors == 0 else StatusColor.WARNING.value, sticky=False, spinner=False)
             if notify_enabled:
                 event = NotificationEvent.RUN_COMPLETED.value if total_errors == 0 else NotificationEvent.RUN_COMPLETED_WITH_ERRORS.value
-                debug_me(f"Sending '{event}' notifications to {len(globals.config.apprise_urls)} configured notification channel(s).")
+                debug_me(f"Sending '{event}' notification to {len(globals.config.apprise_urls)} configured notification channel{_plural(len(globals.config.apprise_urls))}.")
                 send_notification(instance, message, event=event)
+        update_log(instance, message)
         RunHistory().add_run(
             run_type=RunType.BULK.value,
             label=filename if filename else "bulk_import.txt",
@@ -546,7 +546,6 @@ def process_bulk_import_from_ui(
             error_count=total_errors,
             job_id=schedule_id
         )
-        update_log(instance, message)
 
     except Exception as bulk_import_exception:
         notify_web(instance, "progress_bar", { "percent": 100, "bar_type": "bulk" })
@@ -571,7 +570,7 @@ def process_bulk_import_from_ui(
             # not be reported as "failed to start". assets_processed only moves once an item has actually
             # been processed, so it tells the two cases apart.
             if tally.assets_processed[0] > 0:
-                send_notification(instance, f"⚠️ Bulk import of '{display_filename}' stopped unexpectedly after {tally.assets_processed[0]} asset(s) processed • {bulk_import_exception}", event=NotificationEvent.RUN_COMPLETED_WITH_ERRORS.value)
+                send_notification(instance, f"⚠️ Bulk import of '{display_filename}' stopped unexpectedly after {tally.assets_processed[0]} asset{_plural(tally.assets_processed[0])} processed • {bulk_import_exception}", event=NotificationEvent.RUN_COMPLETED_WITH_ERRORS.value)
             else:
                 send_notification(instance, f"🔴 Bulk import of '{display_filename}' failed to start • {bulk_import_exception}", event=NotificationEvent.RUN_FAILED_TO_START.value)
 
@@ -585,7 +584,7 @@ def process_bulk_import_from_ui(
         globals.bulk_import_lock.release()
 
         if tally.updated_asset_map and globals.config.kometa_auto_run:
-            debug_me(f"Enqueueing {len(tally.updated_asset_map)} libraries for targeted Kometa update...")
+            debug_me(f"Enqueueing {len(tally.updated_asset_map)} librar{_plural(len(tally.updated_asset_map), ending='ies')} for targeted Kometa update...")
             globals.kometa_runner.set_instance(instance)
             globals.kometa_runner.enqueue(tally.updated_asset_map)
 
@@ -594,7 +593,6 @@ def scrape_and_upload(
         instance: Instance,
         url: str,
         options: Options,
-        bulk: dict = None,
         tally: ProcessingCallbacks = None
     ):
     """
@@ -644,7 +642,7 @@ def scrape_and_upload(
     # Use the service to do the actual work
     try:
         processor = ArtworkProcessor(globals.plex, callbacks)
-        title, author = processor.scrape_and_process(url, bulk, options)
+        title, author = processor.scrape_and_process(url, options)
         return title, author
     except PlexConnectorException as not_connected:
         debug_me(f"PlexConnectorException: {str(not_connected)}")
@@ -659,7 +657,7 @@ def scrape_and_upload(
 
 def process_uploaded_artwork(
         instance: Instance,
-        file_list,
+        artwork_dict,
         skipped,
         zip_title,
         zip_author,
@@ -724,7 +722,7 @@ def process_uploaded_artwork(
     outcome = RunOutcome.FAILED.value
     try:
         processor.process_uploaded_files(
-            file_list=file_list,
+            artwork_dict=artwork_dict,
             skipped=skipped,
             zip_title=zip_title,
             zip_author=zip_author,
@@ -749,7 +747,7 @@ def process_uploaded_artwork(
         )
 
         if callbacks.updated_asset_map and globals.config.kometa_auto_run:
-            debug_me(f"Enqueueing {len(callbacks.updated_asset_map)} libraries for targeted Kometa update...")
+            debug_me(f"Enqueueing {len(callbacks.updated_asset_map)} librar{_plural(len(callbacks.updated_asset_map), ending='ies')} for targeted Kometa update...")
             globals.kometa_runner.set_instance(instance)
             globals.kometa_runner.enqueue(callbacks.updated_asset_map)
 
@@ -1231,7 +1229,7 @@ if __name__ == "__main__":
                     options=cli_options,
                     tally=tally
                 )
-                debug_me(f"Finished scraping TPDb user URL from CLI with {tally.success_counter[0]} asset(s) updated", "__main__")
+                debug_me(f"Finished scraping TPDb user URL from CLI with {tally.success_counter[0]} asset{_plural(tally.success_counter[0])} updated", "__main__")
                 RunHistory().add_run(
                     run_type=RunType.SCRAPE.value,
                     label=cli_command,
@@ -1273,7 +1271,7 @@ if __name__ == "__main__":
                     options=cli_options,
                     tally=tally
                 )
-                debug_me(f"Finished scraping URL from CLI with {tally.success_counter[0]} asset(s) updated", "__main__")
+                debug_me(f"Finished scraping URL from CLI with {tally.success_counter[0]} asset{_plural(tally.success_counter[0])} updated", "__main__")
                 RunHistory().add_run(
                     run_type=RunType.SCRAPE.value,
                     label=cli_command,

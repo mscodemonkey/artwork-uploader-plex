@@ -6,13 +6,13 @@ it for upload to Plex, separating it from UI/notification concerns.
 """
 
 import os, time
-from typing import Optional, Callable, Tuple
+from typing import Optional, Callable, Tuple, List, Dict
 from scrapers.scraper import Scraper
 from processors.upload_processor import UploadProcessor
 from plex.plex_connector import PlexConnector
 from models.options import Options
 from models.callbacks import ProcessingCallbacks
-from utils.utils import elapsed_time
+from utils.utils import elapsed_time, _plural
 from core import globals
 from core.exceptions import (
     PlexConnectorException,
@@ -20,9 +20,7 @@ from core.exceptions import (
     CollectionNotFound,
     CollectionsNotSupported,
     MovieNotFound,
-    ShowNotFound,
-    NotProcessedByFilter,
-    NotProcessedByExclusion
+    ShowNotFound
 )
 
 class ArtworkProcessor:
@@ -35,7 +33,6 @@ class ArtworkProcessor:
     def scrape_and_process(
         self,
         url: str,
-        bulk: dict,
         options: Options
     ) -> Tuple[Optional[str], Optional[str]]:
         """
@@ -67,12 +64,15 @@ class ArtworkProcessor:
 
         try:
             start_time = time.time()
+            self.callbacks.debug("Calling scraper.scrape")
             scraper.scrape()
+            self.callbacks.debug("Returned from scraper.scrape")
         except ScraperException as e:
             self.callbacks.log(f"❌ Scraper error: {str(e)}")
             raise ScraperException(f"Scraper error: {str(e)}") from e
 
         # Process the scraped artwork
+        self.callbacks.total_assets = scraper.total - scraper.skipped
         processor = UploadProcessor(self.plex, self.callbacks)
         processor.set_options(options)
         # allow_artist_updates needs to know which posters belong to the artist being processed.
@@ -85,80 +85,67 @@ class ArtworkProcessor:
 
         self.callbacks.progress(0, 0, description, "main")
 
-        self.callbacks.log(f"🔍 {description} | Fetched {scraper.total} asset(s) from {f"ThePosterDB" if scraper.source == "theposterdb" else "MediUX"}")
+        self.callbacks.log(f"🔍 {description} | Fetched {scraper.total} asset{_plural(scraper.total)} from {f"ThePosterDB" if scraper.source == "theposterdb" else "MediUX"}")
         if scraper.errored > 0:
-            self.callbacks.log(f"⚠️ {description} | Encountered errors scraping {scraper.errored} asset(s) from {f"ThePosterDB" if scraper.source == "theposterdb" else "MediUX"}")
+            self.callbacks.log(f"⚠️ {description} | Encountered errors scraping {scraper.errored} asset{_plural(scraper.errored)} from {f"ThePosterDB" if scraper.source == "theposterdb" else "MediUX"}")
         if scraper.skipped > 0:
-            self.callbacks.log(f"⏩ {description} | Skipping {scraper.skipped} asset(s) based on exclusions ({scraper.exclusions}), filters ({scraper.filtered}) or errors ({scraper.errored}). Processing {scraper.total - scraper.skipped} asset(s).")
+            self.callbacks.log(f"⏩ {description} | Skipping {scraper.skipped} asset{_plural(scraper.skipped)} based on exclusions ({scraper.exclusions}), filters ({scraper.filtered}) or errors ({scraper.errored}). Processing {scraper.total - scraper.skipped} asset{_plural(scraper.total - scraper.skipped)}.")
 
         if scraper.total - scraper.skipped == 0:
             self.callbacks.progress(1, 1, f"{description} • All assets skipped", "main")
-        
-        # Process collections
-        n = 1
-        if bulk:
-            index = bulk.get("index", 0)
-            total = bulk.get("total", 0)
-            message = bulk.get("title", "")
-            bulk_start_percent = (index / total)
-            bulk_end_percent = ((index + 1) / total)
+
+        # Start progress tracking for this URL's non-skipped assets
+        self.callbacks.start_task(scraper.total - scraper.skipped, description)
 
         title = f"for {scraper.title}" if scraper.title else ""
-        for artwork in scraper.collection_artwork:
+        is_bulk = bool(self.callbacks.bulk_total)
+        
+        # Process collections
+        for col_key, artwork_list in scraper.collection_artwork.items():
+            self.callbacks.debug(f"Processing collection key: {col_key}")
             if globals.cancel_scrape:
                 break
-            self.callbacks.progress(n, scraper.total - scraper.skipped, f"{description} • {n} of {scraper.total - scraper.skipped}", "main")
-            if bulk:
-                this_percent = (n / (scraper.total - scraper.skipped))
-                bulk_percent = (bulk_start_percent + this_percent * (bulk_end_percent - bulk_start_percent)) * 100
-                self.callbacks.progress(bulk_percent, 100, message, bar_type="bulk")
-            n += 1
-            self._process_single_artwork(
-                artwork=artwork,
+            self._process_single_item(
+                item_key=col_key,
+                artwork_list=artwork_list,
                 process_func=processor.process_collection_artwork
-            )
+            )            
 
         # Process movies
-        for artwork in scraper.movie_artwork:
+        for movie_key, artwork_list in scraper.movie_artwork.items():
+            self.callbacks.debug(f"Processing movie key: {movie_key}")
             if globals.cancel_scrape:
                 break
-            self.callbacks.progress(n, scraper.total - scraper.skipped, f"{description} • {n} of {scraper.total - scraper.skipped}", "main")
-            if bulk:
-                this_percent = (n / (scraper.total - scraper.skipped))
-                bulk_percent = (bulk_start_percent + this_percent * (bulk_end_percent - bulk_start_percent)) * 100
-                self.callbacks.progress(bulk_percent, 100, message, bar_type="bulk")
-            n += 1
-            self._process_single_artwork(
-                artwork=artwork,
+            self._process_single_item(
+                item_key=movie_key,
+                artwork_list=artwork_list,
                 process_func=processor.process_movie_artwork
             )
 
         # Process TV shows
-        for artwork in scraper.tv_artwork:
+        for show_key, artwork_list in scraper.tv_artwork.items():
+            self.callbacks.debug(f"Processing TV show key: {show_key}")
             if globals.cancel_scrape:
                 break
-            self.callbacks.progress(n, scraper.total - scraper.skipped, f"{description} • {n} of {scraper.total - scraper.skipped}", "main")
-            if bulk:
-                this_percent = (n / (scraper.total - scraper.skipped))
-                bulk_percent = (bulk_start_percent + this_percent * (bulk_end_percent - bulk_start_percent)) * 100
-                self.callbacks.progress(bulk_percent, 100, message, bar_type="bulk")
-            n += 1
-            self._process_single_artwork(
-                artwork=artwork,
+            self._process_single_item(
+                item_key=show_key,
+                artwork_list=artwork_list,
                 process_func=processor.process_tv_artwork
             )
 
         end_time = time.time()
         elapsed = elapsed_time(end_time - start_time)
+        lib_count = len(self.callbacks.url_libraries_touched)
+        lib_note = f" across {lib_count} libraries [{', '.join(self.callbacks.url_libraries_touched)}]" if lib_count > 1 else f" in {self.callbacks.url_libraries_touched.pop()}" if lib_count == 1 else ""
         if globals.cancel_scrape:
             self.callbacks.progress(1, 1, "", "main")  # nudge to 100% so the frontend clears the bar (it only hides at 100%)
-            self.callbacks.log(f"🛑 {description} | Canceled by user • {self.callbacks.success_counter[0]} asset(s) updated before stopping")
-            if not bulk:
+            self.callbacks.log(f"🛑 {description} | Canceled by user • {self.callbacks.url_success_count} asset{_plural(self.callbacks.url_success_count)} updated{lib_note} before stopping")
+            if not is_bulk:
                 self.callbacks.status(f"Process canceled {f'{title} by {scraper.author}' if title else f"for {scraper.author}'s TPDb portfolio"}", "warning")
         else:
-            failed_note = f" • {self.callbacks.failed_counter[0]} asset(s) failed" if self.callbacks.failed_counter and self.callbacks.failed_counter[0] else ""
-            self.callbacks.log(f"✔️ {description} | {scraper.total - scraper.skipped} asset(s) processed in {elapsed} • {self.callbacks.success_counter[0]} asset(s) updated{failed_note}")
-            if not bulk:
+            failed_note = f" • {self.callbacks.url_failed_count} asset{_plural(self.callbacks.url_failed_count)} failed" if self.callbacks.failed_counter and self.callbacks.url_failed_count else ""
+            self.callbacks.log(f"✔️ {description} | {scraper.total - scraper.skipped} asset{_plural(scraper.total - scraper.skipped)} processed in {elapsed} • {self.callbacks.url_success_count} asset{_plural(self.callbacks.url_success_count)} updated{lib_note}{failed_note}")
+            if not is_bulk:
                 self.callbacks.status(f"Process completed {f'{title} by {scraper.author}' if title else f"for {scraper.author}'s TPDb portfolio"}", "success")
         return scraper.title, scraper.author
 
@@ -169,53 +156,91 @@ class ArtworkProcessor:
            run's artist; an asset the artist has since removed just falls back to protected."""
         from utils.utils import calculate_md5
         mapping = {}
-        for artwork in (scraper.movie_artwork + scraper.tv_artwork + scraper.collection_artwork):
+        all_scraped_artwork_items = []
+        for items in scraper.movie_artwork.values():
+            all_scraped_artwork_items.extend(items)
+        for items in scraper.tv_artwork.values():
+            all_scraped_artwork_items.extend(items)
+        for items in scraper.collection_artwork.values():
+            all_scraped_artwork_items.extend(items)
+
+        for artwork in all_scraped_artwork_items:
             url = artwork.get("url")
             asset_id = artwork.get("id")
             if url and str(asset_id).isdigit():
                 mapping[calculate_md5(url.split("&_cb=")[0])] = int(asset_id)
         return mapping
 
-    def _process_single_artwork(
+    def _process_single_item(
         self,
-        artwork: dict,
-        process_func: Callable[[dict], str]
+        item_key: Tuple,
+        artwork_list: List[Dict],
+        process_func:Callable[[Tuple, List[Dict]]]
     ) -> None:
+        count = len(artwork_list)
+        title = item_key[0]
+        year = item_key[1] if len(item_key) == 5 else None
+        author = item_key[-2]
+        desc = f"{title} ({year}) • {author}" if year else f"{title} • {author}"
+
         """
         Process a single piece of artwork with error handling.
 
         Args:
-            artwork: Artwork dictionary
+            item_key: The key for the movie/TV show/collection
+            artwork_list: List of Artwork dictionaries for the key
             process_func: Function to process the artwork (from UploadProcessor)
-            callbacks: Optional callbacks for UI updates
         """
         try:
             # Process the artwork
-            process_func(artwork)
+            process_func(item_key, artwork_list)
 
         except CollectionNotFound as e:
-            self.callbacks.log(f"⚠️ {str(e)}")
+            result = f"⚠️ {str(e)}"
+            self.callbacks.log(result)
+            self.callbacks.record_result(result, count=count)
+            self.callbacks.advance_task(count, desc)
 
         except CollectionsNotSupported as e:
-            self.callbacks.log(f"⏩ {str(e)}")
+            result = f"⏩ {str(e)}"
+            self.callbacks.log(result)
+            self.callbacks.record_result(result, count=count)
+            self.callbacks.advance_task(count, desc)
 
         except MovieNotFound as e:
-            self.callbacks.log(f"⚠️ {str(e)}")
+            result = f"⚠️ {str(e)}"
+            self.callbacks.log(result)
+            self.callbacks.record_result(result, count=count)
+            self.callbacks.advance_task(count, desc)
 
         except ShowNotFound as e:
-            self.callbacks.log(f"⚠️ {str(e)}")
+            result = f"⚠️ {str(e)}"
+            self.callbacks.log(result)
+            self.callbacks.record_result(result, count=count)
+            self.callbacks.advance_task(count, desc)
 
         except ScraperException as e:
-            self.callbacks.log(f"❌ {str(e)}")
+            result = f"❌ {str(e)}"
             self.callbacks.debug(f"ScraperException: {str(e)}")
+            self.callbacks.log(result)
+            self.callbacks.record_result(result, count=count)
+            self.callbacks.advance_task(count, desc)
 
         except PlexConnectorException as e:
-            self.callbacks.log(f"❌ {str(e)}")
+            result = f"❌ {str(e)}"
             self.callbacks.debug(f"PlexConnectorException: {str(e)}")
+            self.callbacks.log(result)
+            self.callbacks.record_result(result, count=count)
+            self.callbacks.advance_task(count, desc)
 
         except Exception as e:
-            self.callbacks.log(f"❌ {str(e)}")
-            self.callbacks.debug(f"Error processing {artwork["title"]} {f'({artwork["year"]})' if "year" in artwork else ''}:{str(e)}")
+            result = f"❌ {str(e)}"
+            title = item_key[0]
+            year = item_key[1] if len(item_key) == 5 else None
+            self.callbacks.log(result)
+            self.callbacks.record_result(result, count=count)
+            self.callbacks.advance_task(count, desc)
+            self.callbacks.debug(f"Error processing {title} {f'({year})' if year else ''}: {str(e)}")
             self.callbacks.status(
                 f"Error: {str(e)}",
                 "danger",
@@ -225,7 +250,7 @@ class ArtworkProcessor:
 
     def process_uploaded_files(
         self,
-        file_list: list[dict],
+        artwork_dict: dict,
         skipped: int,
         zip_title: Optional[str],
         zip_author: Optional[str],
@@ -245,100 +270,75 @@ class ArtworkProcessor:
         processor = UploadProcessor(self.plex, self.callbacks)
         processor.set_options(options)
 
-        total_files = len(file_list)
+        total_files = sum(len(assets) for category in artwork_dict.values() for assets in category.values())
         title = override_title if override_title else zip_title if zip_title else "Unknown"
+        year = options.year if options.year else None
         author = zip_author if zip_author else "Unknown"
         source = zip_source if zip_source else "Unknown"
+        description = f"{title}{f' ({year})' if year else ''} • {author}"
 
         if total_files > 0:
             # ZIP file titles don't contain year info, even for ZIPs of single movies or TV shows
             # In that case, we try to infer the year from the first file's metadata
             # We determine if it's a single movie/TV ZIP by checking if the title of the ZIP file is part of the title of the first file
             # Otherwise we assume it's a ZIP file containing artwork for multiple shows/movies/collections and leave year as None
-            year = file_list[0].get('year', 'unknown') if title in file_list[0].get('title', 'unknown') else None
-            self.callbacks.debug(f"Processing {total_files} files from {source} ZIP file for {title}{f' ({year})' if year else ''}")
+            year = next((key[1] for category in artwork_dict.values() for key in category if key[1] and len(key) == 5), None)
+            self.callbacks.debug(f"Processing {total_files} file{_plural(total_files)} from {source} ZIP file for {description}")
         else:
             year = None
             self.callbacks.debug("No files to process in uploaded ZIP file")
         
         # Initial progress update
         self.callbacks.debug("Processing uploaded file...")
-        self.callbacks.progress(0, total_files, "Processing ZIP file")
+        # self.callbacks.progress(0, total_files, "Processing ZIP file")
+        
+        # Start progress tracking for this ZIP file's non-skipped assets
+        self.callbacks.start_task(total_files, f"{description} • Processing ZIP file")
 
-        self.callbacks.log(f"⚙️ {title}{f' ({year})' if year else ''} • {author} | Obtained {total_files + skipped} asset(s) from uploaded {'MediUX' if source=="mediux" else 'TPDb'} ZIP file.")
+        self.callbacks.log(f"⚙️ {description} | Obtained {total_files + skipped} asset{_plural(total_files + skipped)} from uploaded {'MediUX' if source=="mediux" else 'TPDb'} ZIP file")
         if skipped > 0:
-            self.callbacks.log(f"⏩ {title}{f' ({year})' if year else ''} • {author} | Skipping {skipped} asset(s) based on filters. Processing {total_files} asset(s).")
+            self.callbacks.log(f"⏩ {description} | Skipping {skipped} asset{_plural(skipped)} based on filters | Processing {total_files} asset{_plural(total_files)}")
 
-        for index, artwork in enumerate(file_list, start=1):
+        # Process collections
+        for col_key, artwork_list in artwork_dict["collections"].items():
+            self.callbacks.debug(f"Processing collection key: {col_key}")
             if globals.cancel_scrape:
                 break
-            # Update progress
-            self.callbacks.progress(index, total_files, f"Processing ZIP file • {index} of {total_files}")
-            # Override title if provided
-            if override_title:
-                artwork['title'] = override_title
-
-            media_type = artwork.get('media')
-
-            # Call the appropriate processor method based on media type
-            if media_type == "Collection":
-                process_func = processor.process_collection_artwork
-            elif media_type == "Movie":
-                process_func = processor.process_movie_artwork
-            elif media_type == "TV Show":
-                process_func = processor.process_tv_artwork
-            elif media_type == "unavailable":
-                self.callbacks.log(f"⚠️ {artwork['title']} {f"({artwork['year']})" if artwork.get('year') else ''} : {artwork['author']} | Movie or TV Show not available on Plex")
-                os.remove(artwork['path'])  # Remove the temporary file after processing
-                try:
-                    os.rmdir(os.path.dirname(artwork['path']))  # Remove the temporary directory if empty
-                    self.callbacks.debug(f"Deleted temporary directory: {os.path.dirname(artwork['path'])}")
-                except OSError as e:
-                    self.callbacks.debug(f"Error deleting temporary directory: {os.path.dirname(artwork['path'])} - {str(e)}")
-                    pass
-                continue
-            else:
-                self.callbacks.log(f"❌ Unknown media type: {media_type}")
-                continue
-
-            # Build status message
-            season_info = f" - Season {artwork['season']}" if artwork.get('season') else ""
-            episode_info = f", Episode {artwork['episode']}" if artwork.get('episode') else ""
-            status_msg = f'Processing {media_type.lower()} artwork for "{artwork["title"]}"{season_info}{episode_info}'
-
-            # Debug logging
-            self.callbacks.debug(status_msg)
-
-            # Update status
-            self.callbacks.status(
-                status_msg,
-                "info",
-                True,  # spinner
-                True   # sticky
+            self._process_single_item(
+                item_key=col_key,
+                artwork_list=artwork_list,
+                process_func=processor.process_collection_artwork
+            )               
+        # Process TV shows
+        for show_key, artwork_list in artwork_dict["tv_shows"].items():
+            self.callbacks.debug(f"Processing TV show key: {show_key}")
+            if globals.cancel_scrape:
+                break
+            self._process_single_item(
+                item_key=show_key,
+                artwork_list=artwork_list,
+                process_func=processor.process_tv_artwork
             )
+        # Process movies
+        for movie_key, artwork_list in artwork_dict["movies"].items():
+            self.callbacks.debug(f"Processing movie key: {movie_key}")
+            if globals.cancel_scrape:
+                break
+            self._process_single_item(
+                item_key=movie_key,
+                artwork_list=artwork_list,
+                process_func=processor.process_movie_artwork
+            )
+        # Process unidentified/unavaiable media
+        for key, artwork_list in artwork_dict["unavailable"].items():
+            self.callbacks.debug(f"Processing unavailable key: {key}")
+            desc = f"{key[0]}{f' ({key[1]})' if len(key) == 5 and key[1] else ''} • {key[-2]}"
+            if globals.cancel_scrape:
+                break
+            self.callbacks.advance_task(len(artwork_list))
+            self.callbacks.log(f"⚠️ {desc} | Skipped {len(artwork_list)} asset{_plural(len(artwork_list))} | Movie or TV Show not available on Plex")
 
-            # Process the artwork if media_type is known
-            if media_type != "unavailable":
-                try:
-                    process_func(artwork)
-
-                except CollectionNotFound as e:
-                    self.callbacks.log(f"⚠️ {str(e)}")
-
-                except MovieNotFound as e:
-                    self.callbacks.log(f"⚠️ {str(e)}")
-
-                except ShowNotFound as e:
-                    self.callbacks.log(f"⚠️ {str(e)}")
-
-                except NotProcessedByExclusion as e:
-                    self.callbacks.log(f"⏩ {str(e)}")
-
-                except NotProcessedByFilter as e:
-                    self.callbacks.log(f"⏩ {str(e)}")
-
-                except Exception as e:
-                    self.callbacks.log(f"❌ {str(e)}")
+        for artwork in (a for category in artwork_dict.values() for assets in category.values() for a in assets):
             try:
                 os.remove(artwork['path'])  # Remove the temporary file after processing
                 self.callbacks.debug(f"Deleted temporary file: {artwork['path']}")
@@ -350,12 +350,16 @@ class ArtworkProcessor:
                 self.callbacks.debug(f"Deleted temporary directory: {os.path.dirname(artwork['path'])}")
             except OSError:
                 pass
+
         # Final progress update
-        failed_note = f" • {self.callbacks.failed_counter[0]} asset(s) failed" if self.callbacks.failed_counter[0] > 0 else ""
+        failed_note = f" • {self.callbacks.failed_counter[0]} asset{_plural(self.callbacks.failed_counter[0])} failed" if self.callbacks.failed_counter[0] > 0 else ""
+        lib_num = len(self.callbacks.libraries_touched)
+        lib_note = f" across {lib_num} libraries [{', '.join(self.callbacks.libraries_touched)}]" if lib_num > 1 else f" in {self.callbacks.libraries_touched.pop()}" if lib_num == 1 else ''
+
         if globals.cancel_scrape:
             self.callbacks.progress(1, 1, "", "main")
-            self.callbacks.log(f"🛑 {title}{f' ({year})' if year else ''} • {author} | Stopped by user. {self.callbacks.assets_processed[0]} file(s) processed • {self.callbacks.success_counter[0]} asset(s) updated{failed_note}.")
+            self.callbacks.log(f"🛑 {description} | Stopped by user: {self.callbacks.assets_processed[0]} file{_plural(self.callbacks.assets_processed[0])} processed • {self.callbacks.success_counter[0]} asset{_plural(self.callbacks.success_counter[0])} updated{failed_note}{lib_note}")
 
         else:
-            self.callbacks.log(f"✔️ {title}{f' ({year})' if year else ''} • {author} | {total_files} file(s) processed • {self.callbacks.success_counter[0]} asset(s) updated{failed_note}.")
-            self.callbacks.progress(total_files, total_files, f"Processing ZIP file • {total_files} of {total_files}")
+            self.callbacks.progress(1, 1, f"Processing ZIP file • {total_files} of {total_files}")
+            self.callbacks.log(f"✔️ {description} | {total_files} file{_plural(total_files)} processed • {self.callbacks.success_counter[0]} asset{_plural(self.callbacks.success_counter[0])} updated{failed_note}{lib_note}")

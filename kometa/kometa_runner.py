@@ -5,15 +5,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional, Tuple, Union, List
 from utils.notifications import debug_me, update_log, log_to_file
-from utils.utils import elapsed_time, title_cleaner
+from utils.utils import elapsed_time, title_cleaner, _plural
 from services.run_history import RunHistory
 from core.enums import FileType, MediaType, RunType, RunTrigger, RunOutcome
 from core.constants import DEFAULT_KOMETA_DEBOUNCE, DEFAULT_KOMETA_CONTAINER_NAME, DOCKER_KOMETA_CONFIG_PATH
 
 def match_key(library_map: Dict, title: str, season: int=None, episode: int=None) -> int:
-    matching_keys = [key for key in library_map if title in library_map[key]["title"]]
+    matching_keys = [
+        key for key in library_map
+        if title == library_map[key]["title"]
+        or title == library_map[key].get("alt_title")
+    ]
     if not matching_keys:
-        matching_keys = [key for key in library_map if title in library_map[key].get("alt_title", None)]
+        matching_keys = [
+            key for key in library_map
+            if title in (library_map[key].get("title") or "")
+            or title in (library_map[key].get("alt_title") or "")
+        ]
     if season is not None and episode is not None:
         ratingKey = next((key for key in matching_keys if any(asset["season"] == season and asset["episode"] == episode for asset in library_map[key]["updated_assets"])), None)
     elif season is not None:
@@ -198,7 +206,7 @@ class KometaRunner:
         with self._lock:
             total_assets = 0
             for library, items in asset_map.items():
-                debug_me(f"Processing {len(items)} items from library {library}")
+                debug_me(f"Processing {len(items)} item{_plural(len(items))} from library {library}")
                 debug_me(items)
                 total_assets += sum(len(data["updated_assets"]) for data in items.values())
                 if library not in self._pending_map:
@@ -206,16 +214,18 @@ class KometaRunner:
                 self._pending_map[library].update(items)
 
             num_libs = len(self._pending_map)
-            debug_me(f"Enqueued {total_assets} assets across {num_libs} libraries ")
-            update_log(self._instance, f"📥 Enqueued {total_assets} asset{'' if total_assets == 1 else 's'} across {num_libs} librar{'y' if num_libs == 1 else 'ies'} for targeted Kometa updates")
+            libs = list(self._pending_map.keys())
+            note = f" across {num_libs} libraries [{', '.join(libs)}]" if num_libs > 1 else f" in {libs[0]}" if num_libs == 1 else ''
+            debug_me(f"Enqueued {total_assets} assets{note}")
+            update_log(self._instance, f"📥 Enqueued {total_assets} asset{_plural(total_assets)}{note} for targeted Kometa updates")
 
             # Reset debounce timer
             if self._timer:
                 debug_me("Timer is active, canceling")
                 self._timer.cancel()
 
-            debug_me(f"Initiating debounce timer of {self.debounce_seconds} seconds")
-            update_log(self._instance, f"⏳ Kometa run due in {int(self.debounce_seconds)} seconds")
+            debug_me(f"Initiating debounce timer of {self.debounce_seconds} second{_plural(self.debounce_seconds)}")
+            update_log(self._instance, f"⏳ Kometa run due in {int(self.debounce_seconds)} second{_plural(self.debounce_seconds)}")
             self._timer = threading.Timer(self.debounce_seconds, self._process_queue)
             self._timer.start()
 
@@ -223,7 +233,7 @@ class KometaRunner:
         """
         Triggered when debounce timer elapses. Extracts queue state, builds YAML, and executes.
         """
-        debug_me(f"Processing queue! {self._pending_map}")
+        debug_me(f"Processing queue!")
         with self._lock:
             if not self._pending_map:
                 return
@@ -353,7 +363,7 @@ class KometaRunner:
 
     def _run_kometa_process(self, config_path, batch_map: Dict[str, Dict[int, str]]):
         """
-        Executes Kometa via Docker Exec or Native Python subprocess.
+        Executes Kometa via Docker Exec
         """
         args_operations = ""
         args_overlays = ""
@@ -406,8 +416,8 @@ class KometaRunner:
             started_at = datetime.now(timezone.utc).isoformat()
             run_label = "kometa_operations"
             log_to_file(run_label)
-
-            update_log(self._instance, f"⚙️ Starting Kometa operations run for {len(titles_operations)} media item{'s' if len(titles_operations) > 1 else ''} in {len(libs_operations)} librar{'ies' if len(libs_operations) > 1 else 'y'} [{', '.join(libs_operations)}]")
+            note = f" across {len(libs_operations)} libraries [{', '.join(libs_operations)}]" if len(libs_operations) > 1 else f" in {list(libs_operations)[0]}"
+            update_log(self._instance, f"⚙️ Starting Kometa operations run for {len(titles_operations)} media item{_plural(len(titles_operations))}{note}")
             refreshed_assets = 0
             
             cmd = [
@@ -566,8 +576,8 @@ class KometaRunner:
                 elif process.returncode == 0:
                     end_time = time.time()
                     process_time = elapsed_time(end_time - start_time)
-                    debug_me(f"Targeted Kometa operations run completed successfully. {refreshed_assets} asset(s) refreshed in Plex in {process_time}.")
-                    update_log(self._instance, f"✔️ Targeted Kometa operations run completed successfully. {refreshed_assets} asset{'s' if refreshed_assets > 1 else ''} refreshed in Plex in {process_time}.")
+                    debug_me(f"Targeted Kometa operations run completed successfully. {refreshed_assets} asset{_plural(refreshed_assets)} refreshed in Plex in {process_time}.")
+                    update_log(self._instance, f"✔️ Targeted Kometa operations run completed successfully. {refreshed_assets} asset{_plural(refreshed_assets)} refreshed in Plex in {process_time}.")
                     run_outcome = RunOutcome.SUCCESS.value
                     
                 else:
@@ -606,7 +616,8 @@ class KometaRunner:
             run_label = "kometa_overlays"
             log_to_file(run_label)
 
-            update_log(self._instance, f"⚙️ Starting Kometa overlays run for {len(titles_overlays)} media item{'s' if len(titles_overlays) > 1 else ''} in {len(libs_overlays)} librar{'ies' if len(libs_overlays) > 1 else 'y'} [{', '.join(libs_overlays)}]")
+            note = f" across {len(libs_overlays)} libraries [{', '.join(libs_overlays)}]" if len(libs_overlays) > 1 else f" in {list(libs_overlays)[0]}"
+            update_log(self._instance, f"⚙️ Starting Kometa overlays run for {len(titles_overlays)} media item{_plural(len(titles_overlays))}{note}")
 
             refreshed_assets = 0
             overlays_applied = 0
@@ -747,9 +758,9 @@ class KometaRunner:
                             applied_overlays = parse_applied_overlays(line)
 
                             if updated_asset.get("status", None) == "new":
-                                update_log(self._instance, f"✅ {desc} | {asset_type} set and [{", ".join(applied_overlays)}] overlay{'s' if len(applied_overlays) > 1 else ''} applied in {current_library}")
+                                update_log(self._instance, f"✅ {desc} | {asset_type} set and [{", ".join(applied_overlays)}] overlay{_plural(len(applied_overlays))} applied in {current_library}")
                             else:
-                                update_log(self._instance, f"♻️ {desc} | {asset_type} refreshed and [{", ".join(applied_overlays)}] overlay{'s' if len(applied_overlays) > 1 else ''} applied in {current_library}")
+                                update_log(self._instance, f"♻️ {desc} | {asset_type} refreshed and [{", ".join(applied_overlays)}] overlay{_plural(len(applied_overlays))} applied in {current_library}")
                             refreshed_assets += 1
                             overlays_applied += len(applied_overlays)
 
@@ -770,8 +781,8 @@ class KometaRunner:
                 elif process.returncode == 0:
                     end_time = time.time()
                     process_time=elapsed_time(end_time - start_time)
-                    debug_me(f"Targeted Kometa overlays run completed successfully. {refreshed_assets} assets refreshed and {overlays_applied} overlays applied in {process_time}.")
-                    update_log(self._instance, f"✔️ Targeted Kometa overlays run completed successfully. {refreshed_assets} asset{'s' if refreshed_assets > 1 else ''} refreshed and {overlays_applied} overlay{'s' if overlays_applied > 1 else ''} applied in {process_time}.")
+                    debug_me(f"Targeted Kometa overlays run completed successfully. {refreshed_assets} asset{_plural(refreshed_assets)} refreshed and {overlays_applied} overlay{_plural(overlays_applied)} applied in {process_time}.")
+                    update_log(self._instance, f"✔️ Targeted Kometa overlays run completed successfully. {refreshed_assets} asset{_plural(refreshed_assets)} refreshed and {overlays_applied} overlay{_plural(overlays_applied)} applied in {process_time}.")
                     run_outcome = RunOutcome.SUCCESS.value
                 else:
                     reason = error_detail or f"Return code {process.returncode}"

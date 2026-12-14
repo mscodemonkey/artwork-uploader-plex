@@ -2,15 +2,15 @@ import math, time
 from typing import Optional, Any
 from processors import media_metadata
 from utils import soup_utils
-from utils.utils import calculate_md5
+from utils.utils import calculate_md5, _plural
 from models.options import Options
 from models.callbacks import ProcessingCallbacks
 from core.exceptions import ScraperException
 from core.config import Config
 from core import globals
-from core.enums import MediaType, ScraperSource
+from core.enums import MediaType, ScraperSource, FileType
 from core.constants import TPDB_API_ASSETS_URL, TPDB_USER_UPLOADS_PER_PAGE, RECONCILE_MIN_COVERAGE, TPDB_COLLECTION_MEDIA_TYPES
-from models.artwork_types import MovieArtworkList, TVArtworkList, CollectionArtworkList
+from models.artwork_types import MovieArtworkDict, TVArtworkDict, CollectionArtworkDict
 
 import sqlite3
 from datetime import datetime, timezone
@@ -37,9 +37,9 @@ class ThePosterDBScraper:
         self.total: int = 0
         self.is_child: bool = False
 
-        self.movie_artwork: MovieArtworkList = []
-        self.tv_artwork: TVArtworkList = []
-        self.collection_artwork: CollectionArtworkList = []
+        self.movie_artwork: MovieArtworkDict = {}
+        self.tv_artwork: TVArtworkDict = {}
+        self.collection_artwork: CollectionArtworkDict = {}
 
         self.user_uploads: int = 0
         self.user_pages: int = 0
@@ -78,8 +78,8 @@ class ThePosterDBScraper:
 
                 # Find out how many total assets and pages there are for this user
                 self.scrape_user_info()
-                self.callbacks.log(f"🔄 TPDb portfolio • {self.author} | Processing {self.user_pages} asset pages with {self.user_uploads} assets")
-                self.callbacks.debug(f"There are {self.user_uploads} assets and {self.user_pages} pages for user {self.author}")
+                self.callbacks.log(f"🔄 TPDb portfolio • {self.author} | Processing {self.user_pages} asset page{_plural(self.user_pages)} with {self.user_uploads} asset{_plural(self.user_uploads)}")
+                self.callbacks.debug(f"There are {self.user_uploads} asset{_plural(self.user_uploads)} and {self.user_pages} page{_plural(self.user_pages)} for user {self.author}")
                 self.callbacks.progress(0, 0, f"Collecting assets from TPDb user {self.author}")
 
                 # With the persistent index enabled, only fetch pages until we reach uploads we
@@ -96,12 +96,12 @@ class ThePosterDBScraper:
                 for user_page in range(self.user_pages):
                     if globals.cancel_scrape:
                         break
-                    self.callbacks.progress(user_page + 1, self.user_pages, f"Collecting assets from TPDb user {self.author} • {user_page + 1} of {self.user_pages} pages • {collected} assets collected of {self.user_uploads}")
+                    self.callbacks.progress(user_page + 1, self.user_pages, f"Collecting assets from TPDb user {self.author} • {user_page + 1} of {self.user_pages} page{_plural(self.user_pages)} • {collected} asset{_plural(collected)} collected of {self.user_uploads}")
                     assets_before = self.total
                     page_scraped = self.scrape_user_page(user_page)
-                    movies = len(self.movie_artwork)
-                    collections = len(self.collection_artwork)
-                    shows = len(self.tv_artwork)
+                    movies = sum(len(self.movie_artwork[key]) for key in self.movie_artwork)
+                    collections = sum(len(self.collection_artwork[key]) for key in self.collection_artwork)
+                    shows = sum(len(self.tv_artwork[key]) for key in self.tv_artwork)
                     collected = movies + shows + collections
                     self.callbacks.debug(f"Processed {user_page + 1} out of {self.user_pages} user pages. Collected {movies} movie, {collections} collection and {shows} TV show assets so far, skipped {self.skipped}")
 
@@ -119,6 +119,13 @@ class ThePosterDBScraper:
             if "/poster/" in self.url:
                 self.callbacks.debug(f"★ Got a poster URL {self.url}, looking up the correct set URL...")
                 poster_soup = soup_utils.cook_soup(self.url)
+                # Fetch TMDb ID from poster page since we're already here
+                try:
+                    self.tmdb_id = int(poster_soup.find('div', {"data-media-id": True})['data-media-id'])
+                    self.callbacks.debug(f"★ Obtained TMDb ID {self.tmdb_id} from poster page")
+                except (KeyError, TypeError, ValueError) as e:
+                    self.callbacks.debug(f"Unable to obtain TMDb ID from poster page: {str(e)}")
+
                 self.url = poster_soup.find('a', title='View Set Page')['href']
 
             if self.url and ("/set/" in self.url or "/user/" in self.url):
@@ -144,20 +151,31 @@ class ThePosterDBScraper:
 
                 self.skipped = self.exclusions + self.filtered + self.errored
 
-                self.total = len(self.movie_artwork) + len(self.tv_artwork) + len(self.collection_artwork) + self.skipped
+                num_assets = (
+                    sum(len(v) for v in self.collection_artwork.values())
+                    + sum(len(v) for v in self.movie_artwork.values())
+                    + sum(len(v) for v in self.tv_artwork.values())
+                )
+                self.total = num_assets + self.skipped
 
                 if self.errored > 0:
-                    self.callbacks.debug(f"⚠️ Encountered errors scraping {self.errored} artwork items from {self.url}")
+                    self.callbacks.debug(f"⚠️ Encountered errors scraping {self.errored} artwork item{_plural(self.errored)} from {self.url}")
                 if self.skipped > 0:
-                    self.callbacks.debug(f"⏩ Skipped {self.skipped} assets(s) out of {self.total} based on exclusions ({self.exclusions}), filters ({self.filtered}) or errors ({self.errored}).")
+                    self.callbacks.debug(f"⏩ Skipped {self.skipped} assets{_plural(self.skipped)} out of {self.total} based on exclusions ({self.exclusions}), filters ({self.filtered}) or errors ({self.errored}).")
                 if self.collection_artwork:
-                    self.callbacks.debug(f"✅ Included {len(self.collection_artwork)} collection asset(s) for {len({item['title'] for item in self.collection_artwork})} collection(s):")
+                    num_assets = sum(len(v) for v in self.collection_artwork.values())
+                    num_items = len(self.collection_artwork)
+                    self.callbacks.debug(f"✅ Included {num_assets} collection asset{_plural(num_assets)} for {num_items} collection{_plural(num_items)}:")
                     self.callbacks.debug(self.collection_artwork)
                 if self.movie_artwork:
-                    self.callbacks.debug(f"✅ Included {len(self.movie_artwork)} movie asset(s) for {len({item['title'] for item in self.movie_artwork})} movie(s):")
+                    num_assets = sum(len(v) for v in self.movie_artwork.values())
+                    num_items = len(self.movie_artwork)
+                    self.callbacks.debug(f"✅ Included {num_assets} movie asset{_plural(num_assets)} for {num_items} movie{_plural(num_items)}:")
                     self.callbacks.debug(self.movie_artwork)
                 if self.tv_artwork:
-                    self.callbacks.debug(f"✅ Included {len(self.tv_artwork)} TV show asset(s) for {len({item['title'] for item in self.tv_artwork})} TV show(s):")
+                    num_assets = sum(len(v) for v in self.tv_artwork.values())
+                    num_items = len(self.tv_artwork)
+                    self.callbacks.debug(f"✅ Included {num_assets} TV show asset{_plural(num_assets)} for {num_items} TV show{_plural(num_items)}:")
                     self.callbacks.debug(self.tv_artwork)
 
                 return
@@ -191,12 +209,12 @@ class ThePosterDBScraper:
                 child_scraper.catalog = catalog
             child_scraper.scrape()
 
-            for artwork in child_scraper.collection_artwork:
-                self.collection_artwork.append(artwork)
-            for artwork in child_scraper.tv_artwork:
-                self.tv_artwork.append(artwork)
-            for artwork in child_scraper.movie_artwork:
-                self.movie_artwork.append(artwork)
+            for key, items in child_scraper.collection_artwork.items():
+                self.collection_artwork.setdefault(key, []).extend(items)
+            for key, items in child_scraper.movie_artwork.items():
+                self.movie_artwork.setdefault(key, []).extend(items)
+            for key, items in child_scraper.tv_artwork.items():
+                self.tv_artwork.setdefault(key, []).extend(items)
 
             self.skipped += child_scraper.skipped
             self.exclusions += child_scraper.exclusions
@@ -267,20 +285,24 @@ class ThePosterDBScraper:
             poster_url = f"{TPDB_API_ASSETS_URL}/{poster_id}{cache_buster}"
             title_p = poster.find('p', class_='p-0 mb-1 text-break').string
 
-            if media_type == "Show": 
+            if media_type == MediaType.SHOW.value:
                 title, season, year = media_metadata.parse_show(title_p)
+                show_key = (title, year, self.tmdb_id, self.author, ScraperSource.THEPOSTERDB.value)
 
                 if season == "Cover":
-                    file_type = "show_cover"
+                    file_type = FileType.SHOW_COVER.value
                 else:
-                    file_type = "season_cover"
+                    file_type = FileType.SEASON_COVER.value
 
                 if self.catalog is not None:
                     self.catalog.append({
-                        "id": poster_id, "title": title, "year": year,
+                        "id": poster_id,
+                        "title": title,
+                        "year": year,
                         "season": season if isinstance(season, int) else None,
-                        "media_type": file_type, "author": self.author,
-                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}",
+                        "media_type": file_type,
+                        "author": self.author,
+                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}"
                     })
                     
                 if (self.options.has_no_filters() and file_type in self.config.tpdb_filters) or self.options.has_filter(file_type):
@@ -289,19 +311,13 @@ class ThePosterDBScraper:
                             f"{i+1}. ✅ Including {file_type.replace('_', ' ')} for '{title} ({year})'"
                             + (f", Season {season}." if isinstance(season, int) else ".")
                         )
-                        show_artwork = {
-                            "title": title,
-                            "author": self.author,
-                            "tmdb_id": self.tmdb_id,
+                        self.tv_artwork.setdefault(show_key, []).append({
                             "url": poster_url,
                             "season": season,
                             "episode": None,
-                            "year": year,
-                            "source": ScraperSource.THEPOSTERDB.value,
                             "id":poster_id,
                             "file_type": file_type
-                        }
-                        self.tv_artwork.append(show_artwork)
+                        })
                     else:
                         self.exclusions += 1
                         self.callbacks.debug(
@@ -318,26 +334,26 @@ class ThePosterDBScraper:
                     )
             elif media_type == MediaType.MOVIE.value:
                 title, year = media_metadata.parse_movie(title_p)
+                movie_key = (title, year, self.tmdb_id, self.author, ScraperSource.THEPOSTERDB.value)
+
                 if self.catalog is not None:
                     self.catalog.append({
-                        "id": poster_id, "title": title, "year": year, "season": None,
-                        "media_type": "movie_poster", "author": self.author,
-                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}",
+                        "id": poster_id,
+                        "title": title,
+                        "year": year,
+                        "season": None,
+                        "media_type": "movie_poster",
+                        "author": self.author,
+                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}"
                     })
                 if (self.options.has_no_filters() and "movie_poster" in self.config.tpdb_filters) or self.options.has_filter("movie_poster"):
                     if not self.options.is_excluded(poster_id):
                         self.callbacks.debug(f"{i+1}. ✅ Including movie poster for '{title} ({year})'.")
-                        movie_artwork = {
-                            "title": title,
-                            "author": self.author,
-                            "tmdb_id": self.tmdb_id,
+                        self.movie_artwork.setdefault(movie_key, []).append({
                             "url": poster_url,
-                            "year": year,
-                            "source": ScraperSource.THEPOSTERDB.value,
                             "id":poster_id,
-                            "file_type": "movie_poster"
-                        }
-                        self.movie_artwork.append(movie_artwork)
+                            "file_type": FileType.MOVIE_POSTER.value
+                        })
                     else:
                         self.exclusions += 1
                         self.callbacks.debug(f"{i+1}. ⏩ Skipping movie poster for '{title} ({year})' based on exclusions.")
@@ -346,24 +362,25 @@ class ThePosterDBScraper:
                     self.callbacks.debug(f"{i+1}. ⏩ Skipping movie poster for '{title} ({year})' based on filters.")
 
             elif media_type in TPDB_COLLECTION_MEDIA_TYPES:
+                col_key = (title_p, self.author, ScraperSource.THEPOSTERDB.value)
                 if self.catalog is not None:
                     self.catalog.append({
-                        "id": poster_id, "title": title_p, "year": None, "season": None,
-                        "media_type": "collection_poster", "author": self.author,
-                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}",
+                        "id": poster_id,
+                        "title": title_p,
+                        "year": None,
+                        "season": None,
+                        "media_type": "collection_poster",
+                        "author": self.author,
+                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}"
                     })
                 if (self.options.has_no_filters() and "collection_poster" in self.config.tpdb_filters) or self.options.has_filter("collection_poster"):
                     if not self.options.is_excluded(poster_id):
                         self.callbacks.debug(f"{i+1}. ✅ Including collection poster for '{title_p}'.")
-                        collection_artwork = {
-                            "title": title_p,
-                            "author": self.author,
+                        self.collection_artwork.setdefault(col_key, []).append({
                             "url": poster_url,
-                            "source": ScraperSource.THEPOSTERDB.value,
                             "id":poster_id,
-                            "file_type": "collection_poster"
-                        }
-                        self.collection_artwork.append(collection_artwork)
+                            "file_type": FileType.COLLECTION_POSTER.value
+                        })
                     else:
                         self.exclusions += 1
                         self.callbacks.debug(f"{i+1}. ⏩ Skipping collection poster for '{title_p}' based on exclusions.")
@@ -373,21 +390,19 @@ class ThePosterDBScraper:
             else:
                 if self.catalog is not None:
                     self.catalog.append({
-                        "id": poster_id, "title": title_p, "year": None, "season": None,
-                        "media_type": "unknown", "author": self.author,
-                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}",
+                        "id": poster_id,
+                        "title": title_p,
+                        "year": None,
+                        "season": None,
+                        "media_type": "unknown",
+                        "author": self.author,
+                        "url": f"{TPDB_API_ASSETS_URL}/{poster_id}"
                     })
                 self.errored += 1
                 self.callbacks.debug(f"⏩ Skipping artwork item - unknown media type: {title_p} | {poster_url}")
                 self.callbacks.log(f"{f'⚠️ {self.title} • ' if self.title is not None else '⚠️ TPDb portfolio • '}{self.author} | {title_p} • Skipping asset (unknown media type)")
 
     def scrape_additional_posters(self) -> None:
-
-        """
-
-        Returns:
-
-        """
         self.callbacks.debug("Looking for additional posters...")
         poster_div = self.soup.find_all('div', class_='row d-flex flex-wrap m-0 w-100 mx-n1 mt-n1')[-1]
         mt4s = self.soup.find('main').find_all('div', class_='mt-4')
@@ -399,7 +414,6 @@ class ThePosterDBScraper:
 
 
     def scrape_additional_sets(self) -> None:
-
         self.callbacks.debug("Looking for additional sets...")
         mt4s = self.soup.find('main').find_all('div', class_='mt-4')
 
@@ -421,9 +435,9 @@ class ThePosterDBScraper:
 
     def _reset_user_collections(self) -> None:
         """Clear the collected artwork lists and skip counters for a user scrape."""
-        self.movie_artwork = []
-        self.tv_artwork = []
-        self.collection_artwork = []
+        self.movie_artwork = {}
+        self.tv_artwork = {}
+        self.collection_artwork = {}
         self.skipped = 0
         self.exclusions = 0
         self.filtered = 0
@@ -449,10 +463,12 @@ class ThePosterDBScraper:
         crawl_started_at = datetime.now(timezone.utc).isoformat()
         state = index.crawl_state(user_key)
         full = self.options.no_cache or full_crawl_due(
-            state["last_full_crawl"] if state else None, self.config.user_cache_refresh_days)
+            state["last_full_crawl"] if state else None, self.config.user_cache_refresh_days
+            )
         self.callbacks.debug(
             f"Cache {'full crawl' if full else 'incremental crawl'} for user {self.author}",
-            "ThePosterDBScraper/scrape")
+            "ThePosterDBScraper/scrape"
+            )
 
         new_rows, seen_ids, clean = self._crawl_user_pages(index, user_key, full)
 
@@ -465,7 +481,8 @@ class ThePosterDBScraper:
                 self.callbacks.debug(
                     f"Upload count for {self.author} changed unexpectedly "
                     f"(ThePosterDB reports {self.user_uploads}, expected {expected}); re-crawling every page",
-                    "ThePosterDBScraper/scrape")
+                    "ThePosterDBScraper/scrape"
+                    )
                 full = True
                 new_rows, seen_ids, clean = self._crawl_user_pages(index, user_key, full=True)
 
@@ -484,12 +501,13 @@ class ThePosterDBScraper:
                 self.callbacks.debug(
                     f"Full crawl for {self.author} saw only {len(seen_ids)} of {self.user_uploads} "
                     f"reported uploads; not tombstoning and retrying a full crawl next run",
-                    "ThePosterDBScraper/scrape")
+                    "ThePosterDBScraper/scrape"
+                    )
             index.record_crawl(user_key, full and covered, self.user_uploads)
 
         if new_rows:
             self.callbacks.cached(new_rows)
-            self.callbacks.log(f"🆕 TPDb user • {self.author} | {new_rows} new asset(s) added to the cache")
+            self.callbacks.log(f"🆕 TPDb user • {self.author} | {new_rows} new asset{_plural(new_rows)} added to the cache")
 
         # Map md5(url) -> asset id for every asset ever recorded for this user (tombstones
         # included), so allow_artist_updates can recognise artwork we applied from this artist.
@@ -517,7 +535,11 @@ class ThePosterDBScraper:
             if globals.cancel_scrape:
                 clean = False
                 break
-            self.callbacks.progress(user_page + 1, self.user_pages, f"Collecting assets from TPDb user {self.author} • {user_page + 1} of {self.user_pages} pages • {collected} assets collected of {self.user_uploads}")
+            self.callbacks.progress(
+                user_page + 1,
+                self.user_pages,
+                f"Collecting assets from TPDb user {self.author} • {user_page + 1} of {self.user_pages} page{_plural(self.user_pages)} • {collected} asset{_plural(collected)} collected of {self.user_uploads}"
+                )
             page_catalog = []
             ok = self.scrape_user_page(user_page, catalog=page_catalog)
             page_ids = {int(asset["id"]) for asset in page_catalog if str(asset.get("id", "")).isdigit()}
@@ -551,25 +573,21 @@ class ThePosterDBScraper:
             year = row["year"]
             poster_url = f"{row['url']}{cache_buster}"
 
-            if media_type in ("show_cover", "season_cover"):
+            if media_type in (FileType.SHOW_COVER.value, FileType.SEASON_COVER.value):
+                cached_show_key = (title, year, self.tmdb_id, self.author, ScraperSource.THEPOSTERDB.value)
                 file_type = media_type
-                season = "Cover" if media_type == "show_cover" else row["season"]
+                season = "Cover" if media_type == FileType.SHOW_COVER.value else row["season"]
                 if (self.options.has_no_filters() and file_type in self.config.tpdb_filters) or self.options.has_filter(file_type):
                     if not self.options.is_excluded(poster_id, season if isinstance(season, int) else None, None):
                         self.callbacks.debug(
                             f"{i+1}. ✅ Including {file_type.replace('_', ' ')} for '{title} ({year})'"
                             + (f", Season {season}." if isinstance(season, int) else "."), "ThePosterDBScraper/get_posters")
-                        self.tv_artwork.append({
-                            "title": title,
-                            "author": self.author,
-                            "tmdb_id": self.tmdb_id,
+                        self.tv_artwork.setdefault(cached_show_key, []).append({
                             "url": poster_url,
                             "season": season,
                             "episode": None,
-                            "year": year,
-                            "source": ScraperSource.THEPOSTERDB.value,
                             "id": poster_id,
-                            "file_type": file_type,
+                            "file_type": file_type
                         })
                     else:
                         self.exclusions += 1
@@ -583,19 +601,15 @@ class ThePosterDBScraper:
                         f"{i+1}. ⏩ Skipping {file_type.replace('_', ' ')} for '{title} ({year})'"
                         + (f", Season {season}." if isinstance(season, int) else "")
                         + f" based on filters.", "ThePosterDBScraper/get_posters")
-            elif media_type == "movie_poster":
-                if (self.options.has_no_filters() and "movie_poster" in self.config.tpdb_filters) or self.options.has_filter("movie_poster"):
+            elif media_type == FileType.MOVIE_POSTER.value:
+                cached_movie_key = (title, year, self.tmdb_id, self.author, ScraperSource.THEPOSTERDB.value)
+                if (self.options.has_no_filters() and FileType.MOVIE_POSTER.value in self.config.tpdb_filters) or self.options.has_filter(FileType.MOVIE_POSTER.value):
                     if not self.options.is_excluded(poster_id):
                         self.callbacks.debug(f"{i+1}. ✅ Including movie poster for '{title} ({year})'.", "ThePosterDBScraper/get_posters")
-                        self.movie_artwork.append({
-                            "title": title,
-                            "author": self.author,
-                            "tmdb_id": self.tmdb_id,
+                        self.movie_artwork.setdefault(cached_movie_key, []).append({
                             "url": poster_url,
-                            "year": year,
-                            "source": ScraperSource.THEPOSTERDB.value,
                             "id": poster_id,
-                            "file_type": "movie_poster",
+                            "file_type": FileType.MOVIE_POSTER.value
                         })
                     else:
                         self.exclusions += 1
@@ -603,17 +617,15 @@ class ThePosterDBScraper:
                 else:
                     self.filtered += 1
                     self.callbacks.debug(f"{i+1}. ⏩ Skipping movie poster for '{title} ({year})' based on filters.", "ThePosterDBScraper/get_posters")
-            elif media_type == "collection_poster":
-                if (self.options.has_no_filters() and "collection_poster" in self.config.tpdb_filters) or self.options.has_filter("collection_poster"):
+            elif media_type == FileType.COLLECTION_POSTER.value:
+                cached_col_key = (title, self.author, ScraperSource.THEPOSTERDB.value)
+                if (self.options.has_no_filters() and FileType.COLLECTION_POSTER.value in self.config.tpdb_filters) or self.options.has_filter(FileType.COLLECTION_POSTER.value):
                     if not self.options.is_excluded(poster_id):
                         self.callbacks.debug(f"{i+1}. ✅ Including collection poster for '{title}'.", "ThePosterDBScraper/get_posters")
-                        self.collection_artwork.append({
-                            "title": title,
-                            "author": self.author,
+                        self.collection_artwork.setdefault(cached_col_key, []).append({
                             "url": poster_url,
-                            "source": ScraperSource.THEPOSTERDB.value,
                             "id": poster_id,
-                            "file_type": "collection_poster",
+                            "file_type": FileType.COLLECTION_POSTER.value
                         })
                     else:
                         self.exclusions += 1
@@ -623,5 +635,10 @@ class ThePosterDBScraper:
                     self.callbacks.debug(f"{i+1}. ⏩ Skipping collection poster for '{title}' based on filters.", "ThePosterDBScraper/get_posters")
 
         self.skipped = self.exclusions + self.filtered + self.errored
-        self.total = len(self.movie_artwork) + len(self.tv_artwork) + len(self.collection_artwork) + self.skipped
-        self.callbacks.debug(f"---------> Total assets applied from cache: {len(self.movie_artwork) + len(self.tv_artwork) + len(self.collection_artwork)} of {self.user_uploads}", "ThePosterDBScraper/scrape")
+        num_assets = (
+            sum(len(v) for v in self.collection_artwork.values())
+            + sum(len(v) for v in self.movie_artwork.values())
+            + sum(len(v) for v in self.tv_artwork.values())
+        )
+        self.total = num_assets + self.skipped
+        self.callbacks.debug(f"---------> Total assets applied from cache: {num_assets} of {self.user_uploads}", "ThePosterDBScraper/scrape")

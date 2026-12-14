@@ -1,15 +1,14 @@
-import time, re, requests
+import re, requests
 from typing import Optional, Any, Callable
 from core.config import Config
 from core import globals
-from utils import soup_utils
-from utils import utils
 from models.options import Options
 from models.callbacks import ProcessingCallbacks
 from core.exceptions import ScraperException
 from core.enums import ScraperSource, FileType
 from core.constants import MEDIUX_API_BASE_URL, MEDIUX_IMG_BASE_URL
-from models.artwork_types import MovieArtworkList, TVArtworkList, CollectionArtworkList
+from models.artwork_types import MovieArtworkDict, TVArtworkDict, CollectionArtworkDict
+from utils.utils import _plural
 
 class MediuxScraper:
 
@@ -28,9 +27,9 @@ class MediuxScraper:
         self.errored: int = 0
         self.total: int = 0
 
-        self.movie_artwork: MovieArtworkList = []
-        self.tv_artwork: TVArtworkList = []
-        self.collection_artwork: CollectionArtworkList = []
+        self.movie_artwork: MovieArtworkDict = {}
+        self.tv_artwork: TVArtworkDict = {}
+        self.collection_artwork: CollectionArtworkDict = {}
 
 
     # Set options - otherwise will use defaults of False
@@ -94,6 +93,7 @@ class MediuxScraper:
         return set_data.get("title") or f"Set #{set_data.get('id', 'Unknown')}"
     
     def scrape(self) -> None:
+        self.callbacks.debug("Running mediux_scraper.scrape")
         try:
             data = self._resolve_url_payload()
             kind = data.get("kind")
@@ -104,18 +104,18 @@ class MediuxScraper:
                 sets = data.get("sets") or []
                 if not sets:
                     raise ScraperException("No set data found in MediUX boxset.")
-                self.callbacks.log(f"🔄 {self.title} • {self.author} | Processing {len(sets)} sets in boxset")
-                self.callbacks.debug(f"Obtained {len(sets)} sets from Boxset '{self.title}' by '{self.author}'")
+                self.callbacks.log(f"🔄 {self.title} • {self.author} | Processing {len(sets)} set{_plural(len(sets))} in boxset")
+                self.callbacks.debug(f"Obtained {len(sets)} set{_plural(len(sets))} from Boxset '{self.title}' by '{self.author}'")
                 self.callbacks.progress(0, 1, "Collecting assets from MediUX boxset", "main")                
                 collected = 0
                 for n, set_data in enumerate(sets, 1):
                     if globals.cancel_scrape:
                         break
-                    self.callbacks.progress(n, len(sets), f"Collecting assets from MediUX boxset • {n} of {len(sets)} sets • {collected} assets collected", "main")
+                    self.callbacks.progress(n, len(sets), f"Collecting assets from MediUX boxset • {n} of {len(sets)} set{_plural(len(sets))} • {collected} asset{_plural(collected)} collected", "main")
                     self._process_set(set_data)
-                    movies = len(self.movie_artwork)
-                    collections = len(self.collection_artwork)
-                    shows = len(self.tv_artwork)
+                    movies = sum(len(v) for v in self.movie_artwork.values())
+                    collections = sum(len(v) for v in self.collection_artwork.values())
+                    shows = sum(len(v) for v in self.tv_artwork.values())
                     collected = movies + shows + collections
                     self.callbacks.debug(
                         f"Processed {n} out of {len(sets)} sets. Collected {movies} movie, "
@@ -136,14 +136,21 @@ class MediuxScraper:
             if self.skipped > 0:
                 self.callbacks.debug(f"⏩ Skipped {self.skipped} assets(s) out of {self.total} based on exclusions ({self.exclusions}), filters ({self.filtered}) or errors ({self.errored}).")
             if self.collection_artwork:
-                self.callbacks.debug(f"✅ Included {len(self.collection_artwork)} collection asset(s) for {len({item['title'] for item in self.collection_artwork})} collection(s):")
+                num_assets = sum(len(v) for v in self.collection_artwork.values())
+                num_items = len(self.collection_artwork)
+                self.callbacks.debug(f"✅ Included {num_assets} collection asset{_plural(num_assets)} for {num_items} collection{_plural(num_items)}:")
                 self.callbacks.debug(self.collection_artwork)
             if self.movie_artwork:
-                self.callbacks.debug(f"✅ Included {len(self.movie_artwork)} movie asset(s) for {len({item['title'] for item in self.movie_artwork})} movie(s):")
+                num_assets = sum(len(v) for v in self.movie_artwork.values())
+                num_items = len(self.movie_artwork)
+                self.callbacks.debug(f"✅ Included {num_assets} movie asset{_plural(num_assets)} for {num_items} movie{_plural(num_items)}:")
                 self.callbacks.debug(self.movie_artwork)
             if self.tv_artwork:
-                self.callbacks.debug(f"✅ Included {len(self.tv_artwork)} TV show asset(s) for {len({item['title'] for item in self.tv_artwork})} TV show(s):")
+                num_assets = sum(len(v) for v in self.tv_artwork.values())
+                num_items = len(self.tv_artwork)
+                self.callbacks.debug(f"✅ Included {num_assets} TV show asset{_plural(num_assets)} for {num_items} TV show{_plural(num_items)}:")
                 self.callbacks.debug(self.tv_artwork)
+            
 
         except ScraperException:
             raise
@@ -169,9 +176,10 @@ class MediuxScraper:
         return f"{MEDIUX_IMG_BASE_URL}/{asset['id']}.{asset['extension']}"
 
     def _extract_movie_assets(self, movie: dict, author: Optional[str], next_idx: Callable) -> None:
-        movie_id = movie.get("id", 0)
+        tmdb_id = int(movie.get("id")) if movie.get("id") else None
         title = movie.get("title", "Unknown")
         year = int(movie["year"]) if movie.get("year") else None
+        movie_key = (title, year, tmdb_id, author, ScraperSource.MEDIUX.value)
         year_suffix = f" ({year})" if year else ""
 
         movie_slots = [
@@ -187,15 +195,11 @@ class MediuxScraper:
             idx = next_idx()
             image_stub = asset["id"]
             if self._is_included(idx, file_type, image_stub, f"'{title}{year_suffix}'"):
-                self.movie_artwork.append({
-                    "title": title,
-                    "year": year,
+                self.movie_artwork.setdefault(movie_key, []).append({
                     "url": self._build_asset_url(asset),
-                    "source": ScraperSource.MEDIUX.value,
                     "id": image_stub,
                     "file_type": file_type,
-                    "author": author,
-                    "tmdb_id": movie_id,
+                    "updated": asset.get("updatedAt", "1999-01-01T00:00:00.000Z")
                 })
     
     def _process_set(self, set_data: dict) -> None:
@@ -214,10 +218,11 @@ class MediuxScraper:
 
         if kind == "showSet":
             show = set_data.get("show") or {}
-            show_id = show.get("id")
+            tmdb_id = int(show.get("id")) if show.get("id") else None
             show_name = show.get("title", "Unknown")
             year = int(show["year"]) if show.get("year") else None
             year_suffix = f" ({year})" if year else ""
+            show_key = (show_name, year, tmdb_id, author, ScraperSource.MEDIUX.value)
             tv_sq_art = 0
 
             show_slots = [
@@ -236,17 +241,13 @@ class MediuxScraper:
                     if slot_key == "squareArt":
                         season_label = f"SquareArt_{tv_sq_art}"
                         tv_sq_art += 1
-                    self.tv_artwork.append({
-                        "title": show_name,
+                    self.tv_artwork.setdefault(show_key, []).append({
                         "season": season_label,
                         "episode": None,
                         "url": self._build_asset_url(asset),
-                        "source": ScraperSource.MEDIUX.value,
-                        "year": year,
                         "id": image_stub,
                         "file_type": file_type,
-                        "author": author,
-                        "tmdb_id": show_id
+                        "updated": asset.get("updatedAt", "1999-01-01T00:00:00.000Z")
                     })
 
             for s in show.get("seasons", []):
@@ -262,17 +263,13 @@ class MediuxScraper:
                     image_stub = asset["id"]
                     label = f"'{show_name}{year_suffix}', Season {season_num}"
                     if self._is_included(idx, file_type, image_stub, label, season=season_num):
-                        self.tv_artwork.append({
-                            "title": show_name,
+                        self.tv_artwork.setdefault(show_key, []).append({
                             "season": season_num,
                             "episode": "Cover" if slot_key == "poster" else None,
                             "url": self._build_asset_url(asset),
-                            "source": ScraperSource.MEDIUX.value,
-                            "year": year,
                             "id": image_stub,
                             "file_type": file_type,
-                            "author": author,
-                            "tmdb_id": show_id
+                            "updated": asset.get("updatedAt", "1999-01-01T00:00:00.000Z")
                         })
 
                 for ep in s.get("episodes", []):
@@ -284,17 +281,13 @@ class MediuxScraper:
                     image_stub = asset["id"]
                     label = f"'{show_name}{year_suffix}', Season {season_num}, Episode {ep_num}"
                     if self._is_included(idx, FileType.TITLE_CARD.value, image_stub, label, season=season_num, episode=ep_num):
-                        self.tv_artwork.append({
-                            "title": show_name,
+                        self.tv_artwork.setdefault(show_key, []).append({
                             "season": season_num,
                             "episode": ep_num,
                             "url": self._build_asset_url(asset),
-                            "source": ScraperSource.MEDIUX.value,
-                            "year": year,
                             "id": image_stub,
                             "file_type": FileType.TITLE_CARD.value,
-                            "author": author,
-                            "tmdb_id": show_id,
+                            "updated": asset.get("updatedAt", "1999-01-01T00:00:00.000Z")
                         })
 
         elif kind == "movieSet":
@@ -304,6 +297,7 @@ class MediuxScraper:
         elif kind == "collectionSet":
             collection = set_data.get("collection") or {}
             col_title = collection.get("title", "Unknown")
+            col_key = (col_title, author, ScraperSource.MEDIUX.value)
             col_slots = [
                 ("poster", FileType.COLLECTION_POSTER.value),
                 ("backdrop", FileType.BACKGROUND.value),
@@ -317,14 +311,11 @@ class MediuxScraper:
                 idx = next_idx()
                 image_stub = asset["id"]
                 if self._is_included(idx, file_type, image_stub, f"'{col_title}'"):
-                    self.collection_artwork.append({
-                        "title": col_title,
+                    self.collection_artwork.setdefault(col_key, []).append({
                         "url": self._build_asset_url(asset),
                         "id": image_stub,
-                        "source": ScraperSource.MEDIUX.value,
                         "file_type": file_type,
-                        "year": None,
-                        "author": author,
+                        "updated": asset.get("updatedAt", "1999-01-01T00:00:00.000Z")
                     })
 
             for movie in collection.get("movies", []):

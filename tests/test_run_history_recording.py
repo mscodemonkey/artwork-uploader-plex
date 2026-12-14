@@ -44,7 +44,7 @@ def test_successful_run_is_recorded_with_its_counters(history):
     globals.plex = MagicMock(tv_libraries=MagicMock(), movie_libraries=MagicMock())
     globals.config = MagicMock(apprise_urls=[])
 
-    def fake_scrape(instance, url, options, bulk, tally=None):
+    def fake_scrape(instance, url, options, bulk=None, tally=None):
         tally.assets(1)
         tally.success(1)
         tally.cached(1)
@@ -187,7 +187,7 @@ def test_an_upload_that_exhausted_its_retries_is_counted_as_an_error(history):
     globals.plex = MagicMock(tv_libraries=MagicMock(), movie_libraries=MagicMock())
     globals.config = MagicMock(apprise_urls=[])
 
-    def fake_scrape(instance, url, options, bulk, tally=None):
+    def fake_scrape(instance, url, options, bulk=None, tally=None):
         tally.assets(1)
         tally.failed(1)
 

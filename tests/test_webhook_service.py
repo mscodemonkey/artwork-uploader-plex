@@ -17,7 +17,11 @@ from services.webhook_service import WebhookEvent, WebhookService, parse_event
 from utils import utils
 
 FAR_FUTURE = "2999-01-01T00:00:00+00:00"
-
+DUNE_ARTWORK = {
+    ("Dune", 2021, 438631, "someone", "theposterdb"): [
+        {"id": 1, "file_type": "movie_poster"}
+    ]
+}
 
 @pytest.fixture
 def index(tmp_path):
@@ -244,7 +248,7 @@ def test_attempt_forces_allow_artist_updates_off(monkeypatch, history):
         def set_options(self, _options):
             self.allow_artist_updates = True      # the inheritance the guard has to undo
 
-        def process_movie_artwork(self, _item):
+        def process_movie_artwork(self, item_key, artwork_list):
             seen["at_upload"] = self.allow_artist_updates
             return ["done"]
 
@@ -255,7 +259,7 @@ def test_attempt_forces_allow_artist_updates_off(monkeypatch, history):
     event = parse_event({"eventType": "Download",
                          "movie": {"title": "Dune", "year": 2021, "tmdbId": 438631}})
     service._attempt(event, ("movie", 438631), _now(), _tally(),
-                     artwork=[{"id": 1, "file_type": "movie_poster"}])
+                     artwork=DUNE_ARTWORK)
 
     assert seen.get("at_upload") is False, \
         "the webhook reached the uploader with allow_artist_updates still on"
@@ -276,13 +280,14 @@ def _applying_service(monkeypatch, results):
         def set_options(self, _options):
             pass
 
-        def process_movie_artwork(self, _item):
+        def process_movie_artwork(self, item_key, artwork_list):
             for res in results:
                 if self.callbacks:
                     self.callbacks.record_result(res)
 
     monkeypatch.setattr(upload_processor_module, "UploadProcessor", _FakeProcessor)
     monkeypatch.setattr(app_globals, "plex", MagicMock())
+    monkeypatch.setattr(app_globals, "config", MagicMock(kometa_auto_run=False))
     return WebhookService()
 
 
@@ -297,7 +302,7 @@ def test_an_applied_import_is_recorded_as_a_successful_webhook_run(monkeypatch, 
     tally = _tally()
 
     service._attempt(_dune(), ("movie", 438631), _now(), tally,
-                     artwork=[{"id": 1, "file_type": "movie_poster"}])
+                     artwork=DUNE_ARTWORK)
 
     runs = history.get_runs()
     assert len(runs) == 1
@@ -315,7 +320,7 @@ def test_a_failed_upload_is_recorded_as_a_failed_webhook_run(monkeypatch, histor
     service = _applying_service(monkeypatch, ["❌ Dune (2021) • someone | Failed to update Poster"])
 
     service._attempt(_dune(), ("movie", 438631), _now(), _tally(),
-                     artwork=[{"id": 1, "file_type": "movie_poster"}])
+                     artwork=DUNE_ARTWORK)
 
     runs = history.get_runs()
     assert runs[0]["outcome"] == "failed"
@@ -329,7 +334,7 @@ def test_artwork_that_never_appeared_in_plex_is_recorded_as_an_error(monkeypatch
     service = _applying_service(monkeypatch, ["Poster not available on Plex"])
 
     service._attempt(_dune(), ("movie", 438631), _now(), _tally(),
-                     attempt=99, artwork=[{"id": 1, "file_type": "movie_poster"}])
+                     attempt=99, artwork=DUNE_ARTWORK)
 
     runs = history.get_runs()
     assert runs[0]["outcome"] == "failed"
@@ -343,7 +348,7 @@ def test_a_retry_does_not_record_a_run_of_its_own(monkeypatch, history):
     service = _applying_service(monkeypatch, ["Poster not available on Plex"])
 
     service._attempt(_dune(), ("movie", 438631), _now(), _tally(),
-                     attempt=0, artwork=[{"id": 1, "file_type": "movie_poster"}])
+                     attempt=0, artwork=DUNE_ARTWORK)
 
     assert history.get_runs() == []
 
@@ -371,7 +376,7 @@ def test_a_retry_carries_the_log_file_the_first_attempt_opened(monkeypatch, hist
     monkeypatch.setattr(webhook_service_module.threading, "Timer", _FakeTimer)
     pending = _applying_service(monkeypatch, ["Poster not available on Plex"])
     pending._attempt(_dune(), ("movie", 438631), _now(), _tally(),
-                     attempt=0, artwork=[{"id": 1, "file_type": "movie_poster"}])
+                     attempt=0, artwork=DUNE_ARTWORK)
 
     log_file = scheduled["args"][-1]
     assert log_file and log_file == notifications.current_log_file()
@@ -421,6 +426,7 @@ class _PlexMovie:
         self.year = 1979
         self.guid = ALIEN_GUID
         self.librarySectionTitle = "Movies"
+        self.locations = [f"/data/movies/{folder}"]
         self.media = [SimpleNamespace(parts=[SimpleNamespace(file=f"/data/movies/{folder}/{file}")])]
         self.fields = [_Field("thumb", locked)]
         self.labels = []
@@ -479,9 +485,8 @@ def edition_library(monkeypatch, tmp_path, index, history):
     monkeypatch.setattr(app_globals, "plex", connector)
 
     # The TMDb ID comes from the poster page, which is a web request. Hand it over directly.
-    def resolve(self, artwork, description, kind):
-        artwork["tmdb_id"] = 348
-        return False
+    def resolve(self, item_key, poster_id, description, kind):
+        return False, 348
     monkeypatch.setattr(upload_processor_module.UploadProcessor, "_resolve_tmdb_id", resolve)
     monkeypatch.setattr("plex.plex_uploader.time.sleep", lambda *a: None)
     monkeypatch.setattr(notifications, "DEFAULT_LOG_PATH", str(tmp_path / "logs"))

@@ -2430,7 +2430,7 @@ function filterLogContent(logContent, logFilterToggles=null) {
     if (!logContent) return;
 
     function isValidLine(line) {
-        const assetRegex = /\b(Poster|Season|Show|Square|Error|Background)\b/i;
+        const assetRegex = /\b(Poster|Season|Specials|Movie|Show|Square|Error|Background|not processed)\b/i;
         return assetRegex.test(line);
     }
 
