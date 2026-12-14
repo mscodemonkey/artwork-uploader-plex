@@ -175,7 +175,7 @@ class ArtworkProcessor:
         self,
         item_key: Tuple,
         artwork_list: List[Dict],
-        process_func:Callable[[Tuple, List[Dict]]]
+        process_func: Callable[[Tuple, List[Dict]], None]
     ) -> None:
         count = len(artwork_list)
         title = item_key[0]
