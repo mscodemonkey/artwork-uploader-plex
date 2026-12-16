@@ -3,14 +3,18 @@ from core import globals
 from models.instance import Instance
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union, List
+from typing import Dict, Optional, Tuple, Union, List, Set
 from utils.notifications import debug_me, update_log, log_to_file
 from utils.utils import elapsed_time, title_cleaner, _plural
 from services.run_history import RunHistory
 from core.enums import FileType, MediaType, RunType, RunTrigger, RunOutcome
 from core.constants import DEFAULT_KOMETA_DEBOUNCE, DEFAULT_KOMETA_CONTAINER_NAME, DOCKER_KOMETA_CONFIG_PATH
 
+def _strip_year(t: Optional[str]) -> str:
+    return re.sub(r"\s*\(\d{4}\)", "", t or "").strip()
+
 def match_key(library_map: Dict, title: str, season: int=None, episode: int=None) -> int:
+    clean_target = _strip_year(title)
     matching_keys = [
         key for key in library_map
         if title == library_map[key]["title"]
@@ -19,15 +23,15 @@ def match_key(library_map: Dict, title: str, season: int=None, episode: int=None
     if not matching_keys:
         matching_keys = [
             key for key in library_map
-            if title in (library_map[key].get("title") or "")
-            or title in (library_map[key].get("alt_title") or "")
+            if clean_target == _strip_year(library_map[key].get("title"))
+            or clean_target == _strip_year(library_map[key].get("alt_title"))
         ]
     if season is not None and episode is not None:
         ratingKey = next((key for key in matching_keys if any(asset["season"] == season and asset["episode"] == episode for asset in library_map[key]["updated_assets"])), None)
     elif season is not None:
         ratingKey = next((key for key in matching_keys if any(asset["season"] == season and (asset["episode"] == "Cover" or asset["episode"] is None) for asset in library_map[key]["updated_assets"])), None)
     else:
-        ratingKey = next((key for key in matching_keys if any(asset["file_type"] in [FileType.MOVIE_POSTER, FileType.COLLECTION_POSTER.value, FileType.SHOW_COVER.value, FileType.BACKGROUND.value, FileType.SQUARE_ART.value] for asset in library_map[key]["updated_assets"])), None)
+        ratingKey = next((key for key in matching_keys if any(asset["file_type"] in [FileType.MOVIE_POSTER.value, FileType.COLLECTION_POSTER.value, FileType.SHOW_COVER.value, FileType.BACKGROUND.value, FileType.SQUARE_ART.value] for asset in library_map[key]["updated_assets"])), None)
     return ratingKey
 
 def match_asset(asset_list: List[Dict], file_type: str, season: int=None, episode: int=None) -> Dict:
@@ -61,10 +65,11 @@ def parse_overlays_log(line: str, title: str) -> Tuple[Optional[int], Optional[i
     clean_line = re.sub(r"\(\d{4}\)", "", clean_line)  # Remove title year if present
     clean_line = re.sub(r"\s+", " ", clean_line).strip()  # Clean up resulting spaces
     
-    title_idx = clean_line.find(title)
+    clean_title = _strip_year(title)
+    title_idx = clean_line.find(clean_title)
     if title_idx == -1:
         return None, None
-    remainder = clean_line[title_idx + len(title) :].strip()
+    remainder = clean_line[title_idx + len(clean_title) :].strip()
 
     # Flexible match for SxxExx anywhere at the start of remainder
     se_match = re.search(r"^S(\d+)E(\d+)\b", remainder, re.IGNORECASE)
@@ -135,6 +140,7 @@ class KometaRunner:
 
     def __init__(self):
         self._pending_map: Dict[str, Dict[int, str]] = {}
+        self._pending_triggers: Set[str] = set()
         self._kometa_libraries: List[str] = []
         self._lock = threading.RLock()
         self._timer: Optional[threading.Timer] = None
@@ -196,7 +202,7 @@ class KometaRunner:
             except Exception as e:
                 debug_me(f"Failed to remove temp file {file_path}: {e}")
     
-    def enqueue(self, asset_map: Dict[str, Dict[int, str]]):
+    def enqueue(self, asset_map: Dict[str, Dict[int, str]], trigger: str = RunTrigger.AUTO.value):
         """
         Enqueues an updated_asset_map and starts/resets the debounce timer.
         """
@@ -206,12 +212,13 @@ class KometaRunner:
         with self._lock:
             total_assets = 0
             for library, items in asset_map.items():
-                debug_me(f"Processing {len(items)} item{_plural(len(items))} from library {library}")
+                debug_me(f"Queueing {len(items)} item{_plural(len(items))} from library {library}")
                 debug_me(items)
                 total_assets += sum(len(data["updated_assets"]) for data in items.values())
                 if library not in self._pending_map:
                     self._pending_map[library] = {}
                 self._pending_map[library].update(items)
+                self._pending_triggers.add(trigger)
 
             num_libs = len(self._pending_map)
             libs = list(self._pending_map.keys())
@@ -245,6 +252,7 @@ class KometaRunner:
                     update_log(self._instance, f"🚨 Unable to initiate Kometa run after 3 attempts")
                     self._attempts = 0
                     self._pending_map.clear()
+                    self._pending_triggers.clear()
                     return
                 debug_me("A Kometa run is already in progress. Re-debouncing queue...")
                 update_log(self._instance, f"⏱️ Another Kometa run is already in progress, waiting {int(self.debounce_seconds)} more seconds")
@@ -256,24 +264,26 @@ class KometaRunner:
 
             # Snapshot pending items and clear queue
             current_batch = self._pending_map.copy()
+            current_triggers = self._pending_triggers.copy()
             self._pending_map.clear()
+            self._pending_triggers.clear()
             self._is_running = True
 
         # Run processing in a background worker thread
         threading.Thread(
             target=self._execute_batch_job,
-            args=(current_batch,),
+            args=(current_batch, current_triggers,),
             daemon=True
         ).start()
 
-    def _execute_batch_job(self, asset_map: Dict[str, Dict[int, str]]):
+    def _execute_batch_job(self, asset_map: Dict[str, Dict[int, str]], triggers: Optional[Set[str]] = None):
         temp_config_path = None
 
         try:
             temp_config_path = self.generate_targeted_yaml(asset_map)
             debug_me(f"Generated targeted temp config file at: {temp_config_path}")
             
-            self._run_kometa_process(temp_config_path, asset_map)
+            self._run_kometa_process(temp_config_path, asset_map, triggers=triggers)
 
         except Exception as e:
             debug_me(f"Error during Kometa execution: {e}")
@@ -285,7 +295,7 @@ class KometaRunner:
             with self._lock:
                 self._is_running = False
 
-    def run_from_cli(self, asset_map: Dict[str, Dict[int, str]]) -> bool:
+    def run_from_cli(self, asset_map: Dict[str, Dict[int, str]], trigger: Optional[str] = None) -> bool:
         """
         Synchronously executes Kometa for CLI runs while respecting active runs
         """
@@ -293,6 +303,7 @@ class KometaRunner:
             return False
         
         temp_config_path = None
+        cli_trigger = trigger or RunTrigger.AUTO.value
 
         if self.is_running:
             debug_me("Another Kometa run is already in progress, skipping CLI run")
@@ -301,7 +312,7 @@ class KometaRunner:
 
         try:
             temp_config_path = self.generate_targeted_yaml(asset_map)
-            self._run_kometa_process(temp_config_path, asset_map)
+            self._run_kometa_process(temp_config_path, asset_map, triggers={cli_trigger})
             return True
 
         except Exception as e:
@@ -361,7 +372,7 @@ class KometaRunner:
 
         return Path(root_config_path)
 
-    def _run_kometa_process(self, config_path, batch_map: Dict[str, Dict[int, str]]):
+    def _run_kometa_process(self, config_path, batch_map: Dict[str, Dict[int, str]], triggers: Optional[Set[str]] = None):
         """
         Executes Kometa via Docker Exec
         """
@@ -380,6 +391,13 @@ class KometaRunner:
         items_overlays = set()
         libs_overlays = set()
         titles_overlays = set()
+
+        if triggers and len(triggers) == 1:
+            run_trigger = next(iter(triggers))
+        elif triggers and len(triggers) >= 2:
+            run_trigger = RunTrigger.MULTIPLE.value
+        else:
+            run_trigger = RunTrigger.AUTO.value
 
         for library, items in batch_map.items():
             if library not in self._kometa_libraries:
@@ -550,7 +568,7 @@ class KometaRunner:
                             author_label = f" • {author}" if author is not None else ""
                             title = this_item.get("alt_title", this_item["title"])
                             year = this_item["year"]
-                            desc = f"{title}{f' ({year})' if year is not None else ''}{author_label}{season_label}{episode_label}"
+                            desc = f"{title}{f' ({year})' if year is not None and f'({year})' not in title else ''}{author_label}{season_label}{episode_label}"
                             
                             if updated_asset.get("status", None) == "new":
                                 text = f"✅ {desc} | {asset_type} set by Kometa in {current_library}"
@@ -601,7 +619,7 @@ class KometaRunner:
                 label=run_label,
                 started_at=started_at,
                 ended_at=datetime.now(timezone.utc).isoformat(),
-                trigger=RunTrigger.AUTO.value,
+                trigger=run_trigger,
                 outcome=run_outcome,
                 assets_processed=refreshed_assets,
                 success_count=refreshed_assets
@@ -753,7 +771,7 @@ class KometaRunner:
                             author_label = f" • {author}" if author is not None else ""
                             title = this_item.get("alt_title", this_item["title"])
                             year = this_item["year"]
-                            desc = f"{title}{f' ({year})' if year is not None else ''}{author_label}{season_label}{episode_label}"
+                            desc = f"{title}{f' ({year})' if year is not None and f'({year})' not in title else ''}{author_label}{season_label}{episode_label}"
 
                             applied_overlays = parse_applied_overlays(line)
 
@@ -805,7 +823,7 @@ class KometaRunner:
                 label=run_label,
                 started_at=started_at,
                 ended_at=datetime.now(timezone.utc).isoformat(),
-                trigger=RunTrigger.AUTO.value,
+                trigger=run_trigger,
                 outcome=run_outcome,
                 assets_processed=refreshed_assets,
                 success_count=refreshed_assets

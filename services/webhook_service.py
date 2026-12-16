@@ -8,8 +8,8 @@ authoritative TMDb resolution, artwork-ID skips, locked-artwork skips, Kometa mo
 code a normal scrape uses, so the webhook inherits all of it without re-implementing any of it.
 """
 
-import threading, time, re
-from dataclasses import dataclass
+import threading, time, re, inspect, os
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import FrozenSet, List, Optional, Tuple, Union
 
@@ -35,6 +35,16 @@ def _log(text: str) -> None:
 
 
 def _debug(message: str, context: Optional[str] = None) -> None:
+    if context is None:
+        frame = inspect.currentframe()
+        try:
+            caller = frame.f_back if frame else None
+            if caller:
+                module = os.path.splitext(os.path.basename(caller.f_code.co_filename))[0]
+                func = caller.f_code.co_name
+                context = f"{module}/{func}"
+        finally:
+            del frame
     from utils.notifications import debug_me
     debug_me(message, context)
 
@@ -42,6 +52,9 @@ def _clean_title(title: str) -> str:
     """Removes year in parenthesis from title"""
     return re.sub(r'\s*\(\d{4}\)$', '', title.strip())
 
+def _extract_year(title: str) -> Optional[int]:
+    match = re.search(r'\((\d{4})\)$', title.strip())
+    return int(match.group(1)) if match else None
 
 @dataclass(frozen=True)
 class WebhookEvent:
@@ -55,6 +68,7 @@ class WebhookEvent:
     episodes: FrozenSet[Tuple[int, int]]
     source: str                    # "radarr" or "sonarr"
     is_upgrade: bool = False
+    upgraded_episodes: FrozenSet[Tuple[int, int]] = frozenset()
     media_folder: Optional[str] = None     # name of the movie's folder, when Radarr says
     media_file: Tuple[str, ...] = ()       # the imported file's path inside that folder
 
@@ -62,7 +76,7 @@ class WebhookEvent:
     def label(self) -> str:
         # Remove the year from the title if the title contains it to avoid duplicating it
         clean_title = _clean_title(self.title)
-        return f"{clean_title} ({self.year})" if self.year else self.title # Keeps the year in the title if the year is not present in the event
+        return f"{clean_title} ({self.year})" if self.year else clean_title # Keeps the year in the title if the year is not present in the event
 
 
 def _int_or_none(value) -> Optional[int]:
@@ -123,14 +137,16 @@ def parse_event(payload: dict) -> Union[WebhookEvent, str, None]:
     movie = payload.get("movie")
     if isinstance(movie, dict) and movie.get("title"):
         media_folder, media_file = _imported_media_path(payload, movie)
+        raw_title = movie["title"]
         return WebhookEvent(
             kind="movie",
-            title=movie["title"],
-            year=_int_or_none(movie.get("year")),
+            title=_clean_title(raw_title),
+            year=_int_or_none(movie.get("year")) or _extract_year(raw_title),
             tmdb_id=_int_or_none(movie.get("tmdbId")),
             tvdb_id=None,
             seasons=frozenset(),
             episodes=frozenset(),
+            is_upgrade=bool(payload.get("isUpgrade", False)),
             source=WebhookSource.RADARR.value,
             media_folder=media_folder,
             media_file=media_file
@@ -148,60 +164,111 @@ def parse_event(payload: dict) -> Union[WebhookEvent, str, None]:
         seasons = frozenset(
             season for season, _ in episodes
         )
+        is_upgrade = bool(payload.get("isUpgrade", False))
+        raw_title = series["title"]
         return WebhookEvent(
             kind="tv",
-            title=series["title"],
-            year=_int_or_none(series.get("year")),
+            title=_clean_title(raw_title),
+            year=_int_or_none(series.get("year")) or _extract_year(raw_title),
             tmdb_id=_int_or_none(series.get("tmdbId")),
             tvdb_id=_int_or_none(series.get("tvdbId")),
             seasons=seasons,
             episodes=episodes,
-            is_upgrade=bool(payload.get("isUpgrade", False)),
+            is_upgrade=is_upgrade,
+            upgraded_episodes=episodes if is_upgrade else frozenset(),
             source=WebhookSource.SONARR.value
         )
     return None
 
+@dataclass
+class _PendingBatch:
+    """Holds a coalesced WebhookEvent while waiting for the initial apply dalay to expire"""
+    event: WebhookEvent
+    started_at: str
+    tally: ProcessingCallbacks
 
 class WebhookService:
-    """Applies cached artwork for imported titles off the request thread, with a retry ladder
-       for the window where an item has been imported but Plex has not scanned it in yet."""
+    """Applies cached artwork for imported titles off the request thread, coalescing bursts of
+       webhooks (e.g. a full season imported by Sonarr) during the initial apply delay window,
+       and retrying while Plex finishes scanning new files."""
 
     def __init__(self) -> None:
+        self._pending: dict[Tuple, _PendingBatch] = {}
         self._inflight: set = set()
         self._lock = threading.Lock()
 
     def enqueue(self, event: WebhookEvent) -> None:
-        """Queue an import event for application. Returns immediately; work happens on a thread."""
+        """Queue an import event for application. Multiple events for the same title/edition
+           arriving during the initial apply delay window are merged into a single batch."""
         key = self._dedupe_key(event)
         with self._lock:
+            if key in self._pending:
+                batch = self._pending[key]
+                batch.event = self._merge_events(batch.event, event)
+                _debug(
+                    f"Coalesced {event.source} import for {event.label} into pending batch "
+                    f"(seasons={sorted(batch.event.seasons)}, episodes={len(batch.event.episodes)}, "
+                    f"is_upgrade={batch.event.is_upgrade})"
+                )
+                return
             if key in self._inflight:
                 _debug(f"Import for {event.label} is already pending, ignoring the duplicate")
                 return
-            self._inflight.add(key)
-        # One history record covers the whole event, retries included, so the run starts
-        # counting from the moment it was accepted and the tally survives every attempt.
-        started_at = datetime.now(timezone.utc).isoformat()
-        tally = ProcessingCallbacks(
-            on_log_update=_log,
-            on_debug=_debug
-        )
+            started_at = datetime.now(timezone.utc).isoformat()
+            tally = ProcessingCallbacks(
+                on_log_update=_log,
+                on_debug=_debug
+            )
+            self._pending[key] = _PendingBatch(
+                event=event,
+                started_at=started_at,
+                tally=tally
+            )
         # Wait a configurable delay before the first attempt: the *arr apps fire the webhook the
         # moment they import a file, usually before Plex has scanned it in, so give Plex a head
-        # start. If it is still not ready by then, the retry ladder takes over.
+        # star and coalesce multi-episode imports into one batch.
         delay = max(0, globals.config.webhook_apply_delay or 0)
-        timer = threading.Timer(delay, self._attempt, args=(event, key, started_at, tally))
+        timer = threading.Timer(delay, self._flush_pending, args=(key,))
         timer.daemon = True
         timer.start()
+
+    @staticmethod
+    def _merge_events(existing: WebhookEvent, incoming: WebhookEvent) -> WebhookEvent:
+        """Merge two Sonarr events for the same show into a single batch."""
+        merged_episodes = existing.episodes | incoming.episodes
+        merged_upgrades = existing.upgraded_episodes | incoming.upgraded_episodes
+        return replace(
+            existing,
+            year=existing.year or incoming.year,
+            tmdb_id=existing.tmdb_id or incoming.tmdb_id,
+            tvdb_id=existing.tvdb_id or incoming.tvdb_id,
+            seasons=existing.seasons | incoming.seasons,
+            episodes=merged_episodes,
+            upgraded_episodes=merged_upgrades,
+            # Only treat the batch as an upgrade if every coalesced item was an upgrade;
+            # if at least one episode is brand new, allow TPDb lookup for show/season covers.
+            is_upgrade=bool(merged_episodes) and merged_upgrades == merged_episodes
+        )
+
+    def _flush_pending(self, key: Tuple) -> None:
+        """Promote a waiting batch from _pending to _inflight and execute its first attempt."""
+        with self._lock:
+            batch = self._pending.pop(key, None)
+            if batch is None:
+                return
+            self._inflight.add(key)
+        self._attempt(batch.event, key, batch.started_at, batch.tally)
 
     @staticmethod
     def _dedupe_key(event: WebhookEvent):
         # An edition in its own folder shares the plain release's TMDb ID, so the folder keeps
         # an import of each apart.
         identity = event.tmdb_id or event.tvdb_id or normalize_title(event.title)
-        return (event.kind, identity, event.seasons, event.episodes, event.media_folder)
+        return (event.kind, identity, event.media_folder)
 
     def _release(self, key) -> None:
         with self._lock:
+            self._pending.pop(key, None)
             self._inflight.discard(key)
 
     def _attempt(
@@ -220,32 +287,7 @@ class WebhookService:
         from processors.upload_processor import UploadProcessor
         outcome = RunOutcome.FAILED.value
         try:
-            # Kometa staged asset pipeline
-            if artwork is None and globals.config.save_to_kometa and globals.config.kometa_auto_run and event.kind == "tv":
-                globals.plex.connect()
-                # Check if there are staged Kometa assets to apply
-                asset_map, not_ready = self._resolve_staged_artwork(event)
-                if not asset_map and not_ready:
-                    if attempt < len(WEBHOOK_RETRY_DELAYS):
-                        delay = WEBHOOK_RETRY_DELAYS[attempt]
-                        _debug(f"{event.label} not in Plex yet, retrying in {delay}s")
-                        timer = threading.Timer(
-                            delay, self._attempt, args=(event, key, started_at, tally, attempt + 1, None, None)
-                        )
-                        timer.daemon = True
-                        timer.start()
-                        return
-                    _log(f"⚠️ Webhook • {event.label} | Imported episodes or seasons have not appeared in Plex, unable check for staged assets")
-                    self._release(key)
-                    return
-
-                if asset_map:
-                    _log(f"📥 Webhook • {event.label} | {event.source.title()} import: queueing for Kometa updates")
-                    self._release(key)
-                    globals.kometa_runner.set_instance(Instance(mode="web", broadcast=True))
-                    globals.kometa_runner.enqueue(asset_map)
-                    return
-
+            # Start logging immediately
             from utils.notifications import log_to_file, resume_log_file
             if log_file:
                 # A retry runs on a fresh Timer thread. Keep the whole ladder in the file the
@@ -256,6 +298,37 @@ class WebhookService:
                 normalized_title = normalize_title(clean_title).replace(" ", "_")
                 log_label = f"webhook_{normalized_title}_{event.year}" if event.year else f"webhook_{normalized_title}"
                 log_file = log_to_file(log_label)
+            
+            # Kometa staged asset pipeline (staged assets only apply to TV Show season covers and episode title cards)
+            if artwork is None and globals.config.save_to_kometa and globals.config.kometa_auto_run and (event.kind == "tv" or event.is_upgrade):
+                globals.plex.connect()
+                # Check if there are staged Kometa assets to apply
+                asset_map, not_ready = self._resolve_staged_artwork(event)
+                if not asset_map and not_ready:
+                    if attempt < len(WEBHOOK_RETRY_DELAYS):
+                        delay = WEBHOOK_RETRY_DELAYS[attempt]
+                        _debug(f"{not_ready} not in Plex yet, retrying in {delay}s")
+                        timer = threading.Timer(
+                            delay, self._attempt, args=(event, key, started_at, tally, attempt + 1, None, log_file)
+                        )
+                        timer.daemon = True
+                        timer.start()
+                        return
+                    _log(f"⚠️ Webhook • {not_ready} has not appeared in Plex, unable to check for staged assets")
+                    self._finish(event, key, started_at, tally, RunOutcome.FAILED.value)
+                    return
+
+                if asset_map:
+                    _log(f"📥 Webhook • {event.label} | {event.source.title()} import: queueing for Kometa updates")
+                    self._finish(event, key, started_at, tally, RunOutcome.SUCCESS.value)
+                    globals.kometa_runner.set_instance(Instance(mode="web", broadcast=True))
+                    globals.kometa_runner.enqueue(asset_map, RunTrigger.WEBHOOK.value)
+                    return
+                else:
+                    if not event.is_upgrade:
+                        _log(f"📥 Webhook • {event.label} | No staged assets found for imported items")
+                    else:
+                        _log(f"📥 Webhook • {event.label} | {event.source.title()} import is an upgrade and artwork has no overlay, no need to reapply")
 
             # Fallback to TPDb user artwork pipeline
             if artwork is None:
@@ -289,7 +362,6 @@ class WebhookService:
                     if tally.unavailable_counter[0] > 0:
                         tally.unavailable_counter[0] = 0
                         pending = artwork
-
                 except (MovieNotFound, ShowNotFound):
                     pending = artwork          # not in Plex yet, retry it
                 except Exception as error:
@@ -320,29 +392,30 @@ class WebhookService:
             outcome = RunOutcome.FAILED.value
         self._finish(event, key, started_at, tally, outcome)
 
-    def _resolve_staged_artwork(self, event: WebhookEvent) -> Tuple[Optional[dict], bool]:
+    def _resolve_staged_artwork(self, event: WebhookEvent) -> Tuple[Optional[dict], str]:
         """Check Plex and the Kometa asset directory for staged artwork matching `event`.
            Returns (asset_map, not_ready):
-             - (None, True) when the show or target episode(s) have not landed in Plex yet.
-             - (asset_map, False) when staged assets exist and are ready for KometaRunner.
-             - ({}, False) when the item is in Plex but has no staged assets on disk."""
+             - (None, str) when the show or target episode(s) have not landed in Plex yet.
+             - (asset_map, "") when staged assets exist and are ready for KometaRunner.
+             - ({}, "") when the item is in Plex but has no staged assets on disk."""
         import os
         from plexapi.exceptions import NotFound
         from utils.utils import get_path_parts, normalize_path
 
         if not event.tmdb_id:
             _debug("Webhook payload did not contain a valid TMDb ID")
-            return None, False
+            return None, ""
 
         base_path = "/assets" if globals.docker else globals.config.kometa_base
-        found_shows = globals.plex.get_item_from_tmdb_id(tmdb_id=event.tmdb_id, media_type=MediaType.TV_SHOW.value)
+
+        found_items = globals.plex.get_item_from_tmdb_id(tmdb_id=event.tmdb_id, media_type=MediaType.TV_SHOW.value if event.kind == "tv" else MediaType.MOVIE.value)
         
-        if not found_shows:
-            # Show itself has not been scanned into Plex yet
-            return None, True
+        if not found_items:
+            # Movie or show has not been scanned into Plex yet
+            return None, event.label
 
         asset_map = {}
-        not_ready = False
+        not_ready = ""
 
         def _has_staged_file(folder: str, match_str: str) -> bool:
             files = os.listdir(folder)
@@ -351,84 +424,137 @@ class WebhookService:
         def _has_overlay_label(plex_item) -> bool:
             labels = [str(label) for label in plex_item.labels] if hasattr(plex_item, "labels") else []
             return KOMETA_OVERLAY_LABEL in labels
-        
-        for library, show in found_shows.items():
-            if getattr(show, "locations", None):
-                show_path = normalize_path(show.locations[0])
-                asset_folder = get_path_parts(show_path)[-1]
+
+        missing_items: List[str] = []
+        for library, item in found_items.items():
+            if getattr(item, "locations", None):
+                if event.kind == "movie" and event.media_folder:
+                    matching_location = next(
+                        (
+                            loc for loc in item.locations
+                            if len(get_path_parts(normalize_path(loc))) >= 2
+                            and get_path_parts(normalize_path(loc))[-2] == event.media_folder
+                        ),
+                        None,
+                    )
+                    if not matching_location:
+                        _debug(f"Skipping '{library}' for {event.label}: folder '{event.media_folder}' not in {item.locations}")
+                        continue
+                    item_path = normalize_path(matching_location)
+                else:
+                    item_path = normalize_path(item.locations[0])
+
+                parts = get_path_parts(item_path)
+                asset_folder = (
+                    parts[-1] if event.kind == "tv"
+                    else parts[-2] if len(parts) >= 2
+                    else _clean_title(event.title)
+                )
             else:
                 asset_folder = _clean_title(event.title)
 
             asset_path = os.path.join(base_path, library, asset_folder)
 
-            _debug(f"Checking staged assets for {event.title} in '{library}': {asset_path}")
+            _debug(f"Checking staged assets for {event.label} in '{library}': {asset_path}")
             if not os.path.isdir(asset_path):
                 continue
 
             library_entries = {}
+            item_title = getattr(item, "title", None)
+            alt_title = item_title if isinstance(item_title, str) and _clean_title(event.title) != _clean_title(item_title) else None
 
-            for s_num, e_num in sorted(event.episodes):
-                season_prefix = f"Season{s_num:02}"
-                if e_num == 1 and not event.is_upgrade: # If it's episode 1 and it's new, it means the season is also new
-                    s_staged_file = _has_staged_file(asset_path, season_prefix)
-                    if s_staged_file:
-                        _debug(f"Found staged season cover: {s_staged_file}")
+            if event.kind == "tv":
+                for s_num, e_num in sorted(event.episodes):
+                    season_prefix = f"Season{s_num:02}"
+                    ep_is_upgrade = (s_num, e_num) in event.upgraded_episodes or (event.is_upgrade and not event.upgraded_episodes)
+                    if e_num == 1 and not ep_is_upgrade: # If it's episode 1 and it's new, it means the season is also new
+                        s_staged_file = _has_staged_file(asset_path, season_prefix)
+                        if s_staged_file:
+                            _debug(f"Found staged season cover: {s_staged_file}")
+                            try:
+                                _season = item.season(s_num)
+                            except NotFound:
+                                _debug(f"{event.label} Season {s_num} not found in library '{library}' yet")
+                                missing_items.append(f"Season {s_num}")
+                                continue
+                            has_overlay = _has_overlay_label(_season)
+                            library_entries[_season.ratingKey] = {
+                                "title": event.title,
+                                "year": event.year,
+                                "media_type": MediaType.TV_SHOW.value,
+                                "updated_assets": [{
+                                    "file_type": FileType.SEASON_COVER.value,
+                                    "author": None,
+                                    "season": s_num,
+                                    "episode": "Cover",
+                                    "status": "new",
+                                    "overlay": has_overlay
+                                }]
+                            }
+                            if alt_title:
+                                library_entries[_season.ratingKey]["alt_title"] = alt_title
+                                
+                        else:
+                            _debug(f"There are no staged assets for {event.label} Season {s_num} for library '{library}'")
+
+                    ep_prefix = f"S{s_num:02}E{e_num:02}"
+                    e_staged_file = _has_staged_file(asset_path, ep_prefix)
+                    if e_staged_file:
+                        _debug(f"Found staged episode title card: {e_staged_file}")
                         try:
-                            _season = show.season(s_num)
+                            _episode = item.episode(season=s_num, episode=e_num)
                         except NotFound:
-                            _debug(f"{event.title} Season {s_num} not found in library '{library}' yet")
-                            not_ready = True
+                            _debug(f"{event.label} {ep_prefix} not found in library '{library}' yet")
+                            missing_items.append(ep_prefix)
                             continue
-                        has_overlay = _has_overlay_label(_season)
-                        library_entries[_season.ratingKey] = {
+                        has_overlay = _has_overlay_label(_episode)
+                        if not ep_is_upgrade or has_overlay: # If it's a new episode or an upgrade for an episode with an overlay
+                            library_entries[_episode.ratingKey] = {
+                                "title": event.title,
+                                "year": event.year,
+                                "media_type": MediaType.TV_SHOW.value,
+                                "updated_assets": [{
+                                    "file_type": FileType.TITLE_CARD.value,
+                                    "author": None,
+                                    "season": s_num,
+                                    "episode": e_num,
+                                    "status": "updated" if ep_is_upgrade else "new",
+                                    "overlay": has_overlay
+                                }]
+                            }
+                            if alt_title:
+                                library_entries[_episode.ratingKey]["alt_title"] = alt_title
+                        else:
+                            _debug(f"Sonarr import is an upgrade and episode {ep_prefix} has no overlay, no need to reapply artwork")
+                    else:
+                        _debug(f"There are no staged assets for {event.label} {ep_prefix} for library '{library}'")
+            else:
+                m_staged_file = _has_staged_file(asset_path, "poster")
+                if m_staged_file:
+                    _debug(f"Found staged movie poster: {m_staged_file}")
+                    if _has_overlay_label(item):
+                        library_entries[item.ratingKey] = {
                             "title": event.title,
                             "year": event.year,
-                            "media_type": MediaType.TV_SHOW.value,
+                            "media_type": MediaType.MOVIE.value,
                             "updated_assets": [{
-                                "file_type": FileType.SEASON_COVER.value,
+                                "file_type": FileType.MOVIE_POSTER.value,
                                 "author": None,
-                                "season": s_num,
-                                "episode": "Cover",
-                                "status": "new",
-                                "overlay": has_overlay
+                                "status": "updated",
+                                "overlay": True
                             }]
                         }
+                        if alt_title:
+                            library_entries[item.ratingKey]["alt_title"] = alt_title
                     else:
-                        _debug(f"There are no staged assets for {event.title} Season {s_num} for library '{library}'")
-
-                ep_prefix = f"S{s_num:02}E{e_num:02}"
-                e_staged_file = _has_staged_file(asset_path, ep_prefix)
-                if e_staged_file:
-                    _debug(f"Found staged episode title card: {e_staged_file}")
-                    try:
-                        _episode = show.episode(season=s_num, episode=e_num)
-                    except NotFound:
-                        _debug(f"{event.title} {ep_prefix} not found in library '{library}' yet")
-                        not_ready = True
-                        continue
-                    has_overlay = _has_overlay_label(_episode)
-                    if not event.is_upgrade or has_overlay:
-                        library_entries[_episode.ratingKey] = {
-                            "title": event.title,
-                            "year": event.year,
-                            "media_type": MediaType.TV_SHOW.value,
-                            "updated_assets": [{
-                                "file_type": FileType.TITLE_CARD.value,
-                                "author": None,
-                                "season": s_num,
-                                "episode": e_num,
-                                "status": "updated" if event.is_upgrade else "new",
-                                "overlay": has_overlay
-                            }]
-                        }
-                    else:
-                        _debug(f"Sonarr import is an upgrade and episode {ep_prefix} has no overlay, no need to reapply artwork")
+                        _debug(f"Radarr import is an upgrade and movie poster has no overlay, no need to reapply artwork")
                 else:
-                    _debug(f"There are no staged assets for {event.title} {ep_prefix} for library '{library}'")
+                    _debug(f"There are no staged assets for {event.label} for library '{library}'")
 
             if library_entries:
                 asset_map[library] = library_entries
 
+        not_ready = f"{event.label} ({', '.join(missing_items)})" if missing_items else ""
         return asset_map, not_ready
 
     def _finish(self, event: WebhookEvent, key, started_at: str,
@@ -459,7 +585,7 @@ class WebhookService:
         if tally.updated_asset_map and globals.config.kometa_auto_run:
             _debug(f"Enqueueing {len(tally.updated_asset_map)} libraries for targeted Kometa update...")
             globals.kometa_runner.set_instance(Instance(mode='web', broadcast=True))
-            globals.kometa_runner.enqueue(tally.updated_asset_map)
+            globals.kometa_runner.enqueue(tally.updated_asset_map, RunTrigger.WEBHOOK.value)
 
     def _collect_artwork(self, event: WebhookEvent) -> List[dict]:
         """Build the artwork dicts to apply by looking the title up in the index for each
@@ -488,7 +614,11 @@ class WebhookService:
             if row:
                 show_key = (row["title"], row["year"], None, row["author"], ScraperSource.THEPOSTERDB.value)
                 artwork.setdefault(show_key, []).append(self._artwork_dict(row, cache_buster, FileType.SHOW_COVER.value))
-            for season in sorted(event.seasons):
+            new_seasons = {
+                s for s, e in event.episodes
+                if (s, e) not in event.upgraded_episodes
+            } or (frozenset() if event.is_upgrade else event.seasons)
+            for season in sorted(new_seasons):
                 season_row = index.lookup(user_keys, event.title, event.year, [FileType.SEASON_COVER.value], season=season)
                 if season_row:
                     if show_key is None:

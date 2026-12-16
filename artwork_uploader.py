@@ -209,7 +209,7 @@ def parse_bulk_file_from_cli(instance: Instance, file_path):
 
         if tally.updated_asset_map and globals.config.kometa_auto_run:
             globals.kometa_runner.set_instance(instance)
-            globals.kometa_runner.run_from_cli(tally.updated_asset_map)
+            globals.kometa_runner.run_from_cli(tally.updated_asset_map, RunTrigger.BULK.value)
 
 # ---------------------- GUI FUNCTIONS ----------------------
 
@@ -310,7 +310,7 @@ def process_scrape_url_from_web(instance: Instance, url: str) -> None:
         if tally.updated_asset_map and globals.config.kometa_auto_run:
             debug_me(f"Enqueueing {len(tally.updated_asset_map)} libraries for targeted Kometa update...")
             globals.kometa_runner.set_instance(instance)
-            globals.kometa_runner.enqueue(tally.updated_asset_map)
+            globals.kometa_runner.enqueue(tally.updated_asset_map, RunTrigger.SCRAPE.value)
 
 
 def run_bulk_import_scrape_in_thread(
@@ -586,7 +586,7 @@ def process_bulk_import_from_ui(
         if tally.updated_asset_map and globals.config.kometa_auto_run:
             debug_me(f"Enqueueing {len(tally.updated_asset_map)} librar{_plural(len(tally.updated_asset_map), ending='ies')} for targeted Kometa update...")
             globals.kometa_runner.set_instance(instance)
-            globals.kometa_runner.enqueue(tally.updated_asset_map)
+            globals.kometa_runner.enqueue(tally.updated_asset_map, RunTrigger.BULK.value)
 
 # Scraped the URL then uploads what it's scraped to Plex or download to Kometa asset directory
 def scrape_and_upload(
@@ -749,7 +749,7 @@ def process_uploaded_artwork(
         if callbacks.updated_asset_map and globals.config.kometa_auto_run:
             debug_me(f"Enqueueing {len(callbacks.updated_asset_map)} librar{_plural(len(callbacks.updated_asset_map), ending='ies')} for targeted Kometa update...")
             globals.kometa_runner.set_instance(instance)
-            globals.kometa_runner.enqueue(callbacks.updated_asset_map)
+            globals.kometa_runner.enqueue(callbacks.updated_asset_map, RunTrigger.UPLOAD.value)
 
 # * Bulk import file I/O functions ---
 def load_bulk_import_file(instance: Instance, filename = None):
@@ -1257,7 +1257,7 @@ if __name__ == "__main__":
             finally:
                 if tally.updated_asset_map and globals.config.kometa_auto_run:
                     globals.kometa_runner.set_instance(cli_instance)
-                    globals.kometa_runner.run_from_cli(tally.updated_asset_map)
+                    globals.kometa_runner.run_from_cli(tally.updated_asset_map, RunTrigger.SCRAPE.value)
 
         # User passed in a poster or set URL, so let's process that
         else:
@@ -1299,7 +1299,7 @@ if __name__ == "__main__":
             finally:
                 if tally.updated_asset_map and globals.config.kometa_auto_run:
                     globals.kometa_runner.set_instance(cli_instance)
-                    globals.kometa_runner.run_from_cli(tally.updated_asset_map)
+                    globals.kometa_runner.run_from_cli(tally.updated_asset_map, RunTrigger.SCRAPE.value)
 
     else:
 

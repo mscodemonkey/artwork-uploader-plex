@@ -103,15 +103,20 @@ class RunType(str, Enum):
 
 class RunTrigger(str, Enum):
     """Type of trigger that triggered a run"""
-    MANUAL = "manual"
-    SCHEDULED = "scheduled"
-    CLI = "cli"
-    RADARR = "radarr"
-    SONARR = "sonarr"
-    AUTO = "automatic"
+    MANUAL = "manual"           # a manually launched run (scrape, bulk or upload)
+    SCHEDULED = "scheduled"     # a scheduled run (bulk)
+    CLI = "cli"                 # a CLI run (scrape or bulk)
+    RADARR = "radarr"           # a Radarr webhook
+    SONARR = "sonarr"           # a Sonarr webhook
+    BULK = "bulk"               # a bulk import file, manual or scheduled, resulting in new or updated assets triggering a Kometa run
+    SCRAPE = "scrape"           # a single URL scraped from the main tab resulting in new or updated assets triggering a Kometa run
+    UPLOAD = "upload"           # an artwork ZIP uploaded through the browser resulting in new or updated assets triggering a Kometa run
+    WEBHOOK = "webhook"         # a Radarr/Sonarr import applied from the cache resulting in new or updated assets triggering a Kometa run
+    MULTIPLE = "multiple"       # multiple events coalescing into a single Kometa run
+    AUTO = "automatic"          # legacy trigger for backwards compatibility
 
 class RunOutcome(str, Enum):
-    SUCCESS = "success"
+    SUCCESS = "success" # run completed without error, with or withour updated assets
     PARTIAL = "partial" # completed, but one or more items errored
     STOPPED = "stopped" # cancelled by the user
     FAILED = "failed"   # an exception aborted the run

@@ -3,6 +3,7 @@
 import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from typing import List, Optional
 from unittest.mock import MagicMock
 
 import pytest
@@ -22,6 +23,7 @@ DUNE_ARTWORK = {
         {"id": 1, "file_type": "movie_poster"}
     ]
 }
+
 
 @pytest.fixture
 def index(tmp_path):
@@ -52,6 +54,56 @@ def _rec(index, user, asset_id, title, year, media_type, season=None):
         "media_type": media_type, "author": user,
         "url": f"https://theposterdb.com/api/assets/{asset_id}",
     }])
+
+
+def _make_plex_show(
+    title: str = "Rivals",
+    locations: Optional[List[str]] = None,
+    seasons: Optional[dict] = None,
+    episodes: Optional[dict] = None,
+) -> MagicMock:
+    """Build a mock plexapi Show with real string attributes and season/episode lookup."""
+    show = MagicMock()
+    show.title = title
+    show.locations = locations if locations is not None else ["/media/TV Shows/Rivals (2024)"]
+
+    seasons_map = seasons or {}
+    episodes_map = episodes or {}
+
+    def _get_season(season_num: int):
+        if season_num not in seasons_map:
+            from plexapi.exceptions import NotFound
+            raise NotFound(f"Season {season_num} not found")
+        return seasons_map[season_num]
+
+    def _get_episode(season: int, episode: int):
+        if (season, episode) not in episodes_map:
+            from plexapi.exceptions import NotFound
+            raise NotFound(f"S{season:02}E{episode:02} not found")
+        return episodes_map[(season, episode)]
+
+    show.season.side_effect = _get_season
+    show.episode.side_effect = _get_episode
+    return show
+
+
+def _make_plex_movie(
+    title: str = "Twelve Monkeys",
+    rating_key: int = 303877,
+    locations: Optional[List[str]] = None,
+    labels: Optional[List[str]] = None,
+) -> MagicMock:
+    """Build a mock plexapi Movie with real string attributes and overlay labels."""
+    movie = MagicMock()
+    movie.title = title
+    movie.ratingKey = rating_key
+    movie.locations = (
+        locations
+        if locations is not None
+        else ["/media/Movies/Twelve Monkeys (1995)/Twelve.Monkeys.1995.mkv"]
+    )
+    movie.labels = labels or []
+    return movie
 
 
 # ------------------------------- parse_event -------------------------------
@@ -177,7 +229,7 @@ def test_dedupe_key():
         return WebhookEvent(kind="tv", title="Show", year=2020, tmdb_id=42, tvdb_id=7,
                             seasons=frozenset(seasons), episodes=frozenset(), source="sonarr")
     assert WebhookService._dedupe_key(series([1])) == WebhookService._dedupe_key(series([1]))
-    assert WebhookService._dedupe_key(series([1])) != WebhookService._dedupe_key(series([2]))
+    assert WebhookService._dedupe_key(series([1])) == WebhookService._dedupe_key(series([2]))
     # falls back to normalized title when there is no id
     no_id = WebhookEvent(kind="movie", title="Léon", year=1994, tmdb_id=None, tvdb_id=None,
                          seasons=frozenset(), episodes=frozenset(), source="radarr")
@@ -636,12 +688,13 @@ def test_a_guid_search_that_finds_nothing_still_checks_the_row_getguid_returned(
     assert len(edition_library.plain.uploaded) == 1
     assert edition_library.edition.uploaded == []
 
+
 # --------------------------------- Kometa pipeline ----------------------------------
 
 @pytest.mark.unit
 def test_staged_tv_episode_1_enqueues_season_and_title_card_to_kometa(monkeypatch, tmp_path, history):
     """A new Episode 1 import with staged Season01 + S01E01 assets queues both directly to
-    KometaRunner, detects overlay labels, and skips the TPDb pipeline and webhook log file."""
+    KometaRunner, detects overlay labels, records a webhook RunHistory entry, and closes the log file."""
     import utils.notifications as notifications
     from core import globals as app_globals
 
@@ -656,9 +709,12 @@ def test_staged_tv_episode_1_enqueues_season_and_title_card_to_kometa(monkeypatc
 
     mock_season = MagicMock(ratingKey=101, labels=[])
     mock_episode = MagicMock(ratingKey=102, labels=[webhook_service_module.KOMETA_OVERLAY_LABEL])
-    mock_show = MagicMock(locations=["/media/TV Shows/Rivals (2024)"])
-    mock_show.season.return_value = mock_season
-    mock_show.episode.return_value = mock_episode
+    mock_show = _make_plex_show(
+        title="Rivals",
+        locations=["/media/TV Shows/Rivals (2024)"],
+        seasons={1: mock_season},
+        episodes={(1, 1): mock_episode},
+    )
 
     mock_plex = MagicMock()
     mock_plex.get_item_from_tmdb_id.return_value = {"TV Shows": mock_show}
@@ -702,9 +758,13 @@ def test_staged_tv_episode_1_enqueues_season_and_title_card_to_kometa(monkeypatc
     assert asset_map["TV Shows"][102]["updated_assets"][0]["file_type"] == "title_card"
     assert asset_map["TV Shows"][102]["updated_assets"][0]["overlay"] is True
 
-    # Did not create a webhook log file or a webhook RunHistory entry
     assert notifications.current_log_file() is None
-    assert history.get_runs() == []
+    runs = history.get_runs()
+    assert len(runs) == 1
+    assert runs[0]["run_type"] == "webhook"
+    assert runs[0]["label"] == "Rivals (2024)"
+    assert runs[0]["outcome"] == "success"
+    assert runs[0]["log_file"] is not None
 
 
 @pytest.mark.unit
@@ -719,8 +779,11 @@ def test_staged_tv_non_episode_1_ignores_season_cover(monkeypatch, tmp_path):
     (asset_dir / "S02E06.jpg").write_bytes(b"fake-ep")
 
     mock_episode = MagicMock(ratingKey=206, labels=[])
-    mock_show = MagicMock(locations=["/media/TV Shows/Rivals (2024)"])
-    mock_show.episode.return_value = mock_episode
+    mock_show = _make_plex_show(
+        title="Rivals",
+        locations=["/media/TV Shows/Rivals (2024)"],
+        episodes={(2, 6): mock_episode},
+    )
 
     mock_plex = MagicMock()
     mock_plex.get_item_from_tmdb_id.return_value = {"TV Shows": mock_show}
@@ -769,8 +832,11 @@ def test_staged_tv_upgrade_only_queues_episodes_with_overlays(monkeypatch, tmp_p
 
     ep1_no_overlay = MagicMock(ratingKey=101, labels=[])
     ep2_with_overlay = MagicMock(ratingKey=102, labels=[webhook_service_module.KOMETA_OVERLAY_LABEL])
-    mock_show = MagicMock(locations=["/media/TV Shows/Rivals (2024)"])
-    mock_show.episode.side_effect = lambda season, episode: ep1_no_overlay if episode == 1 else ep2_with_overlay
+    mock_show = _make_plex_show(
+        title="Rivals",
+        locations=["/media/TV Shows/Rivals (2024)"],
+        episodes={(1, 1): ep1_no_overlay, (1, 2): ep2_with_overlay},
+    )
 
     mock_plex = MagicMock()
     mock_plex.get_item_from_tmdb_id.return_value = {"TV Shows": mock_show}
@@ -809,8 +875,7 @@ def test_staged_tv_upgrade_only_queues_episodes_with_overlays(monkeypatch, tmp_p
 @pytest.mark.unit
 def test_staged_tv_episode_not_in_plex_yet_schedules_retry(monkeypatch, tmp_path):
     """When staged assets exist on disk but Plex has not scanned the episode in yet, _attempt
-    schedules a retry via Timer and does not enqueue Kometa or open a webhook log file."""
-    from plexapi.exceptions import NotFound
+    schedules a retry via Timer and keeps the active webhook log file open for the retry ladder."""
     import utils.notifications as notifications
     from core import globals as app_globals
 
@@ -821,8 +886,11 @@ def test_staged_tv_episode_not_in_plex_yet_schedules_retry(monkeypatch, tmp_path
     asset_dir.mkdir(parents=True)
     (asset_dir / "S02E06.jpg").write_bytes(b"fake-ep")
 
-    mock_show = MagicMock(locations=["/media/TV Shows/Rivals (2024)"])
-    mock_show.episode.side_effect = NotFound("Episode not scanned yet")
+    mock_show = _make_plex_show(
+        title="Rivals",
+        locations=["/media/TV Shows/Rivals (2024)"],
+        episodes={},
+    )
 
     mock_plex = MagicMock()
     mock_plex.get_item_from_tmdb_id.return_value = {"TV Shows": mock_show}
@@ -866,7 +934,9 @@ def test_staged_tv_episode_not_in_plex_yet_schedules_retry(monkeypatch, tmp_path
     assert scheduled.get("started") is True
     assert scheduled["args"][4] == 1  # attempt incremented to 1
     mock_kometa.enqueue.assert_not_called()
-    assert notifications.current_log_file() is None
+    log_file = notifications.current_log_file()
+    assert log_file is not None
+    assert log_file.endswith("_webhook_rivals_2024.log")
 
 
 @pytest.mark.unit
@@ -883,7 +953,10 @@ def test_no_staged_assets_falls_back_to_tpdb_pipeline(monkeypatch, tmp_path, his
     asset_dir = tmp_path / "TV Shows" / "Rivals (2024)"
     asset_dir.mkdir(parents=True)
 
-    mock_show = MagicMock(locations=["/media/TV Shows/Rivals (2024)"])
+    mock_show = _make_plex_show(
+        title="Rivals",
+        locations=["/media/TV Shows/Rivals (2024)"],
+    )
     mock_plex = MagicMock()
     mock_plex.get_item_from_tmdb_id.return_value = {"TV Shows": mock_show}
     mock_kometa = MagicMock()
@@ -921,3 +994,284 @@ def test_no_staged_assets_falls_back_to_tpdb_pipeline(monkeypatch, tmp_path, his
     assert len(runs) == 1
     assert runs[0]["outcome"] == "skipped"
     assert runs[0]["log_file"].startswith("20")
+
+
+@pytest.mark.unit
+def test_staged_movie_upgrade_with_overlay_sets_alt_title_when_plex_title_differs(monkeypatch, tmp_path, history):
+    """When Radarr sends 'Twelve Monkeys' on an upgrade and Plex indexes it as '12 Monkeys'
+    with an Overlay label and staged poster, Kometa is queued with alt_title='12 Monkeys'."""
+    from core import globals as app_globals
+
+    asset_dir = tmp_path / "Movies" / "Twelve Monkeys (1995)"
+    asset_dir.mkdir(parents=True)
+    (asset_dir / "poster.jpg").write_bytes(b"fake-jpg")
+
+    monkeypatch.setattr(app_globals, "docker", False)
+    monkeypatch.setattr(
+        app_globals,
+        "config",
+        MagicMock(save_to_kometa=True, kometa_auto_run=True, kometa_base=str(tmp_path)),
+    )
+
+    movie = _make_plex_movie(
+        title="12 Monkeys",
+        rating_key=303877,
+        locations=["/media/Movies/Twelve Monkeys (1995)/12.Monkeys.1995.mkv"],
+        labels=[webhook_service_module.KOMETA_OVERLAY_LABEL],
+    )
+    mock_plex = MagicMock()
+    mock_plex.get_item_from_tmdb_id.return_value = {"Movies": movie}
+    monkeypatch.setattr(app_globals, "plex", mock_plex)
+
+    mock_kometa = MagicMock()
+    monkeypatch.setattr(app_globals, "kometa_runner", mock_kometa)
+
+    event = WebhookEvent(
+        kind="movie",
+        title="Twelve Monkeys",
+        year=1995,
+        tmdb_id=63,
+        tvdb_id=None,
+        seasons=frozenset(),
+        episodes=frozenset(),
+        source="radarr",
+        is_upgrade=True,
+        media_folder="Twelve Monkeys (1995)",
+        media_file=("12.Monkeys.1995.mkv",),
+    )
+
+    WebhookService()._attempt(event, ("movie", 63, "Twelve Monkeys (1995)"), _now(), _tally())
+
+    mock_kometa.enqueue.assert_called_once_with(
+        {
+            "Movies": {
+                303877: {
+                    "title": "Twelve Monkeys",
+                    "year": 1995,
+                    "media_type": "Movie",
+                    "updated_assets": [{
+                        "file_type": "movie_poster",
+                        "author": None,
+                        "status": "updated",
+                        "overlay": True,
+                    }],
+                    "alt_title": "12 Monkeys",
+                }
+            }
+        },
+        "webhook",
+    )
+    runs = history.get_runs()
+    assert len(runs) == 1
+    assert runs[0]["outcome"] == "success"
+
+
+@pytest.mark.unit
+def test_staged_movie_upgrade_without_overlay_skips_kometa_and_tpdb(monkeypatch, tmp_path, history):
+    """A movie upgrade with a staged poster but no Overlay label does not trigger Kometa
+    or fall back to ThePosterDB."""
+    from core import globals as app_globals
+
+    asset_dir = tmp_path / "Movies" / "I Play Rocky (2026)"
+    asset_dir.mkdir(parents=True)
+    (asset_dir / "poster.jpg").write_bytes(b"fake-jpg")
+
+    monkeypatch.setattr(app_globals, "docker", False)
+    monkeypatch.setattr(
+        app_globals,
+        "config",
+        MagicMock(save_to_kometa=True, kometa_auto_run=True, kometa_base=str(tmp_path)),
+    )
+
+    movie = _make_plex_movie(
+        title="I Play Rocky",
+        rating_key=400123,
+        locations=["/media/Movies/I Play Rocky (2026)/I.Play.Rocky.2026.mkv"],
+        labels=[],
+    )
+    mock_plex = MagicMock()
+    mock_plex.get_item_from_tmdb_id.return_value = {"Movies": movie}
+    monkeypatch.setattr(app_globals, "plex", mock_plex)
+
+    mock_kometa = MagicMock()
+    monkeypatch.setattr(app_globals, "kometa_runner", mock_kometa)
+
+    event = WebhookEvent(
+        kind="movie",
+        title="I Play Rocky",
+        year=2026,
+        tmdb_id=1286656,
+        tvdb_id=None,
+        seasons=frozenset(),
+        episodes=frozenset(),
+        source="radarr",
+        is_upgrade=True,
+        media_folder="I Play Rocky (2026)",
+        media_file=("I.Play.Rocky.2026.mkv",),
+    )
+
+    WebhookService()._attempt(event, ("movie", 1286656, "I Play Rocky (2026)"), _now(), _tally())
+
+    mock_kometa.enqueue.assert_not_called()
+    runs = history.get_runs()
+    assert len(runs) == 1
+    assert runs[0]["outcome"] == "skipped"
+
+
+# ------------------------- coalescing & upgrade handling -------------------------
+
+@pytest.mark.unit
+def test_enqueue_coalesces_multiple_sonarr_episodes_into_single_batch(monkeypatch):
+    """Multiple Sonarr episode webhooks arriving within webhook_apply_delay merge into one
+    batch with a single Timer and combined seasons/episodes."""
+    from core import globals as app_globals
+
+    timers = []
+
+    class _FakeTimer:
+        def __init__(self, interval, function, args=()):
+            self.interval = interval
+            self.function = function
+            self.args = args
+            self.daemon = False
+            timers.append(self)
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(webhook_service_module.threading, "Timer", _FakeTimer)
+    monkeypatch.setattr(app_globals, "config", MagicMock(webhook_apply_delay=5))
+
+    service = WebhookService()
+    ep1 = parse_event({
+        "eventType": "Download",
+        "isUpgrade": False,
+        "series": {"title": "The Pitt", "year": 2025, "tmdbId": 250307, "tvdbId": 445566},
+        "episodes": [{"seasonNumber": 1, "episodeNumber": 1}],
+    })
+    ep2 = parse_event({
+        "eventType": "Download",
+        "isUpgrade": False,
+        "series": {"title": "The Pitt", "year": 2025, "tmdbId": 250307, "tvdbId": 445566},
+        "episodes": [{"seasonNumber": 1, "episodeNumber": 2}],
+    })
+
+    service.enqueue(ep1)
+    service.enqueue(ep2)
+
+    assert len(timers) == 1
+    key = WebhookService._dedupe_key(ep1)
+    assert key in service._pending
+    merged = service._pending[key].event
+    assert merged.seasons == frozenset({1})
+    assert merged.episodes == frozenset({(1, 1), (1, 2)})
+    assert merged.is_upgrade is False
+    assert merged.upgraded_episodes == frozenset()
+
+
+@pytest.mark.unit
+def test_coalesced_mixed_upgrade_batch_tracks_per_episode_upgrades(monkeypatch, tmp_path):
+    """When Episode 1 is an upgrade and Episode 2 is new in the same coalesced batch:
+    - Season01 cover is NOT queued (Episode 1 was an upgrade)
+    - S01E01 title card is NOT queued (upgrade without overlay)
+    - S01E02 title card IS queued as 'new'
+    - batch is_upgrade is False so TPDb fallback still runs if no staged assets exist."""
+    from core import globals as app_globals
+
+    asset_dir = tmp_path / "TV Shows" / "The Pitt (2025)"
+    asset_dir.mkdir(parents=True)
+    (asset_dir / "Season01.jpg").write_bytes(b"fake-season")
+    (asset_dir / "S01E01.jpg").write_bytes(b"fake-ep1")
+    (asset_dir / "S01E02.jpg").write_bytes(b"fake-ep2")
+
+    ep1_upgrade = MagicMock(ratingKey=101, labels=[])
+    ep2_new = MagicMock(ratingKey=102, labels=[])
+    mock_show = _make_plex_show(
+        title="The Pitt",
+        locations=["/media/TV Shows/The Pitt (2025)"],
+        episodes={(1, 1): ep1_upgrade, (1, 2): ep2_new},
+    )
+
+    mock_plex = MagicMock()
+    mock_plex.get_item_from_tmdb_id.return_value = {"TV Shows": mock_show}
+    mock_kometa = MagicMock()
+
+    monkeypatch.setattr(app_globals, "docker", False)
+    monkeypatch.setattr(
+        app_globals,
+        "config",
+        MagicMock(save_to_kometa=True, kometa_auto_run=True, kometa_base=str(tmp_path), webhook_apply_delay=5),
+    )
+    monkeypatch.setattr(app_globals, "plex", mock_plex)
+    monkeypatch.setattr(app_globals, "kometa_runner", mock_kometa)
+
+    class _NoopTimer:
+        def __init__(self, interval, function, args=()):
+            self.function = function
+            self.args = args
+            self.daemon = False
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(webhook_service_module.threading, "Timer", _NoopTimer)
+
+    service = WebhookService()
+    ev1 = parse_event({
+        "eventType": "Download",
+        "isUpgrade": True,
+        "series": {"title": "The Pitt", "year": 2025, "tmdbId": 250307, "tvdbId": 445566},
+        "episodes": [{"seasonNumber": 1, "episodeNumber": 1}],
+    })
+    ev2 = parse_event({
+        "eventType": "Download",
+        "isUpgrade": False,
+        "series": {"title": "The Pitt", "year": 2025, "tmdbId": 250307, "tvdbId": 445566},
+        "episodes": [{"seasonNumber": 1, "episodeNumber": 2}],
+    })
+
+    service.enqueue(ev1)
+    service.enqueue(ev2)
+    key = WebhookService._dedupe_key(ev1)
+    assert service._pending[key].event.is_upgrade is False
+
+    service._flush_pending(key)
+
+    mock_show.season.assert_not_called()
+    mock_kometa.enqueue.assert_called_once()
+    asset_map = mock_kometa.enqueue.call_args[0][0]
+    assert list(asset_map["TV Shows"].keys()) == [102]
+    assert asset_map["TV Shows"][102]["updated_assets"][0]["status"] == "new"
+
+
+@pytest.mark.unit
+def test_upgrade_import_falls_through_to_tpdb_lookup(monkeypatch, history):
+    """Even if all items in a batch are upgrades (and no Kometa staged assets apply), the webhook
+    falls through to ThePosterDB lookup."""
+    from core import globals as app_globals
+
+    monkeypatch.setattr(
+        app_globals,
+        "config",
+        MagicMock(save_to_kometa=False, kometa_auto_run=False, webhook_tpdb_users=["someuser"]),
+    )
+
+    service = WebhookService()
+    collect_spy = MagicMock(return_value=None)
+    monkeypatch.setattr(service, "_collect_artwork", collect_spy)
+
+    event = parse_event({
+        "eventType": "Download",
+        "isUpgrade": True,
+        "movie": {"title": "Dune", "year": 2021, "tmdbId": 438631},
+    })
+    key = WebhookService._dedupe_key(event)
+    service._inflight.add(key)
+
+    service._attempt(event, key, _now(), _tally())
+
+    collect_spy.assert_called_once_with(event)
+    assert key not in service._inflight
+    runs = history.get_runs()
+    assert len(runs) == 1
+    assert runs[0]["outcome"] == "skipped"
