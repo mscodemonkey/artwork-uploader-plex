@@ -724,6 +724,18 @@ def setup_socket_handlers(
                         )
                     else:
                         run["html_label"] = f"<i class='bi bi-x-octagon text-danger' title='{label}'>&nbsp;Error parsing URL</i>"
+                elif label and "kometa" in label:
+                    label = label.replace("_", " ").title()
+                    run["html_label"] = f"<span class='text-nowrap'>{label} <i class='bi bi-trash3 inline-run-btn text-danger cursor-pointer' style='cursor: pointer; font-size: 0.8rem;' title='Delete run' {onclick}></i></span>"
+                elif label and ".txt" in label:
+                    safe_label = html.escape(label, quote=True)
+                    open_onclick = f"onclick=\"openBulkImportFile('{escape_js_attr(label)}'); return false;\""
+                    run["html_label"] = (
+                        f"<span class='text-nowrap'>"
+                        f"<a href='#' class='text-decoration-none text-reset' title='{safe_label}' {open_onclick}>Bulk Import</a> "
+                        f"<i class='bi bi-trash3 inline-run-btn text-danger cursor-pointer' style='cursor: pointer; font-size: 0.8rem;' title='Delete run' {onclick}></i>"
+                        f"</span>"
+                    )
                 elif label:
                     run["html_label"] = f"<span class='text-nowrap'>{label} <i class='bi bi-trash3 inline-run-btn text-danger cursor-pointer' style='cursor: pointer; font-size: 0.8rem;' title='Delete run' {onclick}></i></span>"
 

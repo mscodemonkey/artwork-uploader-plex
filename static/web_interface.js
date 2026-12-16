@@ -2009,6 +2009,33 @@ function loadBulkFileList() {
     });
 }
 
+/* Send user to Bulk Import tab with a specific file open */
+
+function openBulkImportFile(filename) {
+    if (!filename || !bulkFileSwitcher) return;
+
+    const optionExists = Array.from(bulkFileSwitcher.options).some(
+        (opt) => !opt.disabled && opt.value === filename
+    );
+
+    if (!optionExists) {
+        updateStatus(`Bulk import file '${filename}' not found`, "warning", false, false, "exclamation-triangle");
+        return;
+    }
+
+    const bulkTab = document.querySelector("#myTab a[data-bs-target='#bulk-import'], #bulk-import-tab");
+    if (bulkTab) {
+        bootstrap.Tab.getOrCreateInstance(bulkTab).show();
+    }
+
+    if (bulkFileSwitcher.value !== filename) {
+        bulkFileSwitcher.value = filename;
+        bulkFileSwitcher.dispatchEvent(new Event("change"));
+    } else if (currentBulkImport !== filename) {
+        loadBulkFile(filename);
+    }
+}
+
 /* Loading the run history */
 
 const RUN_HISTORY_OUTCOME_LABELS = {
@@ -2041,6 +2068,11 @@ const RUN_HISTORY_TRIGGER_LABELS = {
     cli: "Command line",
     radarr: "Radarr",
     sonarr: "Sonarr",
+    bulk: "Bulk import",
+    scrape: "Scrape",
+    upload: "Upload",
+    webhook: "Webhook",
+    multiple: "Multiple",
     automatic: "Automatic"
 };
 
@@ -2050,6 +2082,11 @@ const RUN_HISTORY_TRIGGER_ICONS = {
     cli: "code-square",
     radarr: "film",
     sonarr: "tv",
+    bulk: "journal-text",
+    scrape: "arrow-repeat",
+    upload: "cloud-arrow-up",
+    webhook: "broadcast-pin",
+    multiple: "stack",
     automatic: "robot"
 }
 

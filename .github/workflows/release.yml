@@ -97,7 +97,21 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ steps.get_version.outputs.TAG }}" \
-            --title "Release ${{ steps.get_version.outputs.TAG }}" \
-            --generate-notes \
-            dist/*.zip dist/*.tar.gz
+          TAG="${{ steps.get_version.outputs.TAG }}"
+          if [ -f RELEASE_NOTES.md ] && [ -s RELEASE_NOTES.md ]; then
+            PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || echo "")
+            cp RELEASE_NOTES.md /tmp/release_body.md
+            if [ -n "$PREV_TAG" ]; then
+              REPO_URL="https://github.com/${{ github.repository }}"
+              printf "\n\n**Full Changelog**: %s/compare/%s...%s\n" "$REPO_URL" "$PREV_TAG" "$TAG" >> /tmp/release_body.md
+            fi
+            gh release create "$TAG" \
+              --title "Release $TAG" \
+              --notes-file /tmp/release_body.md \
+              dist/*.zip dist/*.tar.gz
+          else
+            gh release create "$TAG" \
+              --title "Release $TAG" \
+              --generate-notes \
+              dist/*.zip dist/*.tar.gz
+          fi

@@ -5,7 +5,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from core.enums import FileType, RunOutcome
+import kometa.kometa_runner as kometa_runner_module
+from core import globals as app_globals
+from core.enums import FileType, MediaType, RunOutcome, RunTrigger, RunType
 from kometa.kometa_runner import (
     KometaRunner,
     match_key,
@@ -16,6 +18,7 @@ from kometa.kometa_runner import (
     parse_applied_overlays,
     parse_error_line,
 )
+from services.run_history import RunHistory
 
 
 # ==============================================================================
@@ -27,6 +30,7 @@ def test_match_library_name():
     assert match_library_name("| Applying Overlays for the TV Shows Library |") == "TV Shows"
     assert match_library_name("| Movies Library Operations |") == "Movies"
     assert match_library_name("Regular log line without headers") is None
+
 
 def test_parse_operations_log():
     """Verify parsing of Kometa operation log lines for posters, season covers, and title cards."""
@@ -41,6 +45,7 @@ def test_parse_operations_log():
     # Title Card
     res3 = parse_operations_log("Metadata: asset_directory updated VisionQuest S01E03's poster to [File]")
     assert res3 == {"title": "VisionQuest", "asset_type": FileType.TITLE_CARD.value, "season": 1, "episode": 3}
+
 
 def test_parse_overlays_log():
     """Verify title/season/episode extraction from overlay progress log lines."""
@@ -63,11 +68,13 @@ def test_parse_overlays_log():
     # Unrelated line
     assert parse_overlays_log("Unrelated show title line", "VisionQuest") == (None, None)
 
+
 def test_parse_applied_overlays():
     """Verify regex extraction of overlay names from Kometa overlay summary lines."""
     line = "Overlay File (1) 1080p-DV, Overlay File (2) HDR10"
     overlays = parse_applied_overlays(line)
     assert overlays == ["1080p-DV", "HDR10"]
+
 
 def test_match_key_and_match_asset():
     """Verify matching ratingKey and specific updated_asset entries in the library map."""
@@ -95,6 +102,7 @@ def test_match_key_and_match_asset():
     assert asset is not None
     assert asset["author"] == "RandalPink87"
 
+
 # ==============================================================================
 # Queueing & Debounce Tests
 # ==============================================================================
@@ -121,6 +129,7 @@ def sample_asset_map():
         }
     }
 
+
 def test_enqueue_starts_and_resets_debounce_timer(sample_asset_map):
     """Verify that enqueueing assets merges pending maps and resets the timer."""
     runner = KometaRunner()
@@ -128,7 +137,7 @@ def test_enqueue_starts_and_resets_debounce_timer(sample_asset_map):
     with patch("threading.Timer") as mock_timer_cls, \
          patch("kometa.kometa_runner.update_log"), \
          patch("kometa.kometa_runner.debug_me"):
-        
+
         mock_timer_inst = MagicMock()
         mock_timer_cls.return_value = mock_timer_inst
 
@@ -143,17 +152,213 @@ def test_enqueue_starts_and_resets_debounce_timer(sample_asset_map):
         mock_timer_inst.cancel.assert_called_once()
         assert mock_timer_inst.start.call_count == 2
 
+
 @patch("threading.Thread")
 def test_process_queue_launches_execution_thread(mock_thread_cls, sample_asset_map):
-    """Verify _process_queue snapshots pending_map, sets _is_running, and launches batch worker."""
+    """Verify _process_queue snapshots pending_map and pending_triggers, sets _is_running, and launches batch worker."""
     runner = KometaRunner()
     runner._pending_map = sample_asset_map.copy()
+    runner._pending_triggers = {RunTrigger.WEBHOOK.value}
 
     runner._process_queue()
 
     assert runner._is_running is True
     assert runner._pending_map == {}  # Map should be cleared after snapshot
+    assert runner._pending_triggers == set()
     mock_thread_cls.assert_called_once()
+    assert mock_thread_cls.call_args.kwargs["args"] == (sample_asset_map, {RunTrigger.WEBHOOK.value})
+
+
+# ==============================================================================
+# Trigger Attribution Tests
+# ==============================================================================
+
+def _movie_asset_map(rating_key: int = 101, title: str = "Dune", overlay: bool = False) -> dict:
+    return {
+        "Movies": {
+            rating_key: {
+                "title": title,
+                "year": 2021,
+                "media_type": MediaType.MOVIE.value,
+                "updated_assets": [
+                    {
+                        "file_type": FileType.MOVIE_POSTER.value,
+                        "author": "jtarrio",
+                        "status": "new",
+                        "overlay": overlay,
+                    }
+                ],
+            }
+        }
+    }
+
+
+def _setup_trigger_runner(monkeypatch, tmp_path):
+    """Stub config, YAML generation, subprocess execution, and RunHistory for trigger tests."""
+    real_history = RunHistory(str(tmp_path / "run_history.json"))
+    monkeypatch.setattr(kometa_runner_module, "RunHistory", lambda: real_history)
+    monkeypatch.setattr(kometa_runner_module, "log_to_file", lambda *a, **kw: None)
+    monkeypatch.setattr(kometa_runner_module, "update_log", lambda *a, **kw: None)
+
+    monkeypatch.setattr(app_globals, "docker", False)
+    monkeypatch.setattr(
+        app_globals,
+        "config",
+        MagicMock(
+            kometa_config_path=str(tmp_path),
+            kometa_container_name="kometa",
+            kometa_debounce=0.05,
+        ),
+    )
+
+    class _FakeProc:
+        returncode = 0
+
+        def __init__(self):
+            self.stdout = io.StringIO("")
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(kometa_runner_module.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+
+    runner = KometaRunner()
+
+    def _fake_generate(batch_map):
+        runner._kometa_libraries = list(batch_map.keys())
+        cfg = tmp_path / "temp_kometa_run.yml"
+        cfg.write_text("libraries: {}\n", encoding="utf-8")
+        return cfg
+
+    monkeypatch.setattr(runner, "generate_targeted_yaml", _fake_generate)
+    return runner, real_history
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    [
+        RunTrigger.WEBHOOK.value,
+        RunTrigger.SCRAPE.value,
+        RunTrigger.BULK.value,
+        RunTrigger.UPLOAD.value,
+    ],
+)
+def test_kometa_runner_records_single_source_trigger(monkeypatch, tmp_path, trigger):
+    """When all items enqueued during a debounce window share the same trigger,
+    KometaRunner records that exact trigger on the resulting RunHistory entry."""
+    runner, history = _setup_trigger_runner(monkeypatch, tmp_path)
+
+    timers = []
+
+    class _ManualTimer:
+        def __init__(self, interval, function, args=()):
+            self.function = function
+            self.args = args
+            self.canceled = False
+            timers.append(self)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            self.canceled = True
+
+    class _ImmediateThread:
+        def __init__(self, target, args=(), daemon=False):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(kometa_runner_module.threading, "Timer", _ManualTimer)
+    monkeypatch.setattr(kometa_runner_module.threading, "Thread", _ImmediateThread)
+
+    runner.enqueue(_movie_asset_map(101, "Dune"), trigger=trigger)
+    runner.enqueue(_movie_asset_map(102, "Arrival"), trigger=trigger)
+
+    assert len(timers) == 2
+    assert timers[0].canceled is True
+
+    timers[-1].function()
+
+    runs = history.get_runs()
+    assert len(runs) == 1
+    assert runs[0]["run_type"] == RunType.KOMETA.value
+    assert runs[0]["label"] == "kometa_operations"
+    assert runs[0]["trigger"] == trigger
+    assert runs[0]["outcome"] == RunOutcome.SUCCESS.value
+
+
+def test_kometa_runner_coalesces_mixed_triggers_into_multiple(monkeypatch, tmp_path):
+    """When items from different sources coalesce into a single batch and span both
+    operations and overlays, both RunHistory entries record trigger='multiple'."""
+    runner, history = _setup_trigger_runner(monkeypatch, tmp_path)
+
+    timers = []
+
+    class _ManualTimer:
+        def __init__(self, interval, function, args=()):
+            self.function = function
+            self.canceled = False
+            timers.append(self)
+
+        def start(self):
+            pass
+
+        def cancel(self):
+            self.canceled = True
+
+    class _ImmediateThread:
+        def __init__(self, target, args=(), daemon=False):
+            self.target = target
+            self.args = args
+
+        def start(self):
+            self.target(*self.args)
+
+    monkeypatch.setattr(kometa_runner_module.threading, "Timer", _ManualTimer)
+    monkeypatch.setattr(kometa_runner_module.threading, "Thread", _ImmediateThread)
+
+    runner.enqueue(_movie_asset_map(101, "Dune", overlay=False), trigger=RunTrigger.BULK.value)
+    runner.enqueue(_movie_asset_map(102, "Arrival", overlay=True), trigger=RunTrigger.SCRAPE.value)
+
+    timers[-1].function()
+
+    runs = history.get_runs()
+    assert len(runs) == 2
+    assert {r["label"] for r in runs} == {"kometa_operations", "kometa_overlays"}
+    assert all(r["trigger"] == RunTrigger.MULTIPLE.value for r in runs)
+    assert runner._pending_triggers == set()
+
+
+@pytest.mark.parametrize(
+    "passed_trigger, expected_trigger",
+    [
+        (RunTrigger.BULK.value, RunTrigger.BULK.value),
+        (RunTrigger.SCRAPE.value, RunTrigger.SCRAPE.value),
+        (None, RunTrigger.AUTO.value),
+    ],
+)
+def test_kometa_runner_cli_run_records_upstream_or_auto_trigger(
+    monkeypatch, tmp_path, passed_trigger, expected_trigger
+):
+    """Synchronous CLI runs record the upstream trigger (bulk/scrape) or fall back to automatic."""
+    runner, history = _setup_trigger_runner(monkeypatch, tmp_path)
+
+    ok = runner.run_from_cli(_movie_asset_map(101, "Dune", overlay=False), trigger=passed_trigger)
+
+    assert ok is True
+    runs = history.get_runs()
+    assert len(runs) == 1
+    assert runs[0]["trigger"] == expected_trigger
+
 
 # ==============================================================================
 # YAML Generation Tests
@@ -162,12 +367,12 @@ def test_process_queue_launches_execution_thread(mock_thread_cls, sample_asset_m
 def test_generate_targeted_yaml_updates_settings_and_filters_libraries(tmp_path):
     """Verify generate_targeted_yaml creates temp config with optimization flags and stripped collections."""
     runner = KometaRunner()
-    
+
     # Mock config path
     config_dir = tmp_path / "kometa_config"
     config_dir.mkdir()
     main_yml = config_dir / "config.yml"
-    
+
     initial_yaml = """
 libraries:
   TV Shows:
@@ -194,7 +399,7 @@ settings:
 
         assert temp_path.exists()
         assert temp_path.name == "temp_kometa_run.yml"
-        
+
         # Read back generated YAML to verify settings
         import yaml
         with open(temp_path, "r", encoding="utf-8") as f:
@@ -268,6 +473,7 @@ def test_run_kometa_process_executes_docker_command_and_logs_history(
     assert first_run_call["outcome"] == RunOutcome.SUCCESS.value
     assert first_run_call["assets_processed"] == 1
 
+
 # ==============================================================================
 # Lock & Disk Cleanup Tests
 # ==============================================================================
@@ -297,6 +503,7 @@ def test_is_running_detects_in_memory_and_disk_lock(tmp_path):
         # 4. Cleanup releases lock state
         temp_yaml.unlink()
         assert runner.is_running is False
+
 
 def test_execute_batch_job_cleans_up_temp_files_on_failure(tmp_path, sample_asset_map):
     """Verify _execute_batch_job cleans up both the temp YAML and Kometa cache files."""
@@ -333,6 +540,7 @@ def test_execute_batch_job_cleans_up_temp_files_on_failure(tmp_path, sample_asse
         assert not temp_cache.exists()
         assert not temp_cache_wal.exists()
 
+
 def test_process_queue_re_debounces_when_already_running(sample_asset_map):
     """Verify _process_queue increments attempts and schedules a retry timer if Kometa is busy."""
     runner = KometaRunner()
@@ -353,6 +561,7 @@ def test_process_queue_re_debounces_when_already_running(sample_asset_map):
         mock_timer_inst.start.assert_called_once()
         assert len(runner._pending_map) == 1  # Batch preserved for retry
 
+
 def test_process_queue_aborts_after_max_retries(sample_asset_map):
     """Verify _process_queue stops retrying and resets attempts after 3 failed attempts."""
     runner = KometaRunner()
@@ -369,6 +578,7 @@ def test_process_queue_aborts_after_max_retries(sample_asset_map):
         assert runner._attempts == 0
         mock_timer_cls.assert_not_called()  # Should not schedule another timer
         assert "after 3" in mock_update_log.call_args[0][1]
+
 
 # ==============================================================================
 # Error Line Parsing Tests
