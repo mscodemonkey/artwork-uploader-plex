@@ -1,3 +1,34 @@
+> [!WARNING]
+> **This repository is deprecated and no longer actively maintained.**
+>
+> **Artwork Uploader for Plex** has been rebranded as **Artwork Curator** and moved to a new repository:
+>
+> ## 👉 [github.com/NakedRoboticCore/artwork-curator](https://github.com/NakedRoboticCore/artwork-curator)
+>
+> All future development, bug fixes, releases, and container images will be published exclusively there (starting with **v1.7.2**, with an exciting major **v2.0.0** release to follow).
+
+### Why the move?
+
+As the project evolved beyond its original scope, it made sense to give it a fresh name and new home:
+* **New home repository:** While Martin ([mscodemonkey](https://github.com/mscodemonkey)) did a fantastic job evolving Brian Brown's original Plex Poster Set Helper into a full application, he has been away from the project over the past year. During that time, I have—alongside other valuable contributors—effectively become the primary maintainer. Without repository ownership, there were limits to what we could manage and ship, so moving the project to `NakedRoboticCore/artwork-curator` gives it an active home and clears the way for new features going forward. I want to thank Martin for allowing me to make my first contribution to the project just over a year ago when I developed the Kometa Asset Directory support.
+* **Rebranding to Artwork Curator:** With support for local media assets, Kometa asset directories, automated & targeted Kometa runs, staging, scheduling, and Sonarr/Radarr webhooks that automatically keep your Plex artwork updated, the app is much more than a simple uploader—**Artwork Curator** better reflects what it does.
+* **Clean foundation for v2.0.0:** Starting fresh with the new name, entry point (`artwork_curator.py`), and image (`ghcr.io/nakedroboticcore/artwork-curator`) avoids breaking changes down the road—especially ahead of the major **v2.0.0** release introducing Subscriptions (spoiler alert!).
+
+### How to migrate from v1.7.1
+
+Your existing `config.json`, bulk import files, and history remain compatible—you just need to point your setup at the new repo and image:
+
+* **Docker (`docker-compose.yml`):**
+  * Change `image:` from `ghcr.io/mscodemonkey/artwork-uploader:latest` to `ghcr.io/nakedroboticcore/artwork-curator:latest`.
+  * Update your container bind-mount targets from `/artwork-uploader/...` to `/artwork-curator/...` (`bulk_imports`, `config`, and `logs`).
+  * Update `container_name:` to `artwork-curator` (and optionally the service name to `artwork_curator`).
+  * You can remove `RUNNING_IN_DOCKER=1` from `environment:`—it is now built directly into the image.
+* **Native Python / CLI:**
+  * Re-clone from `https://github.com/nakedroboticcore/artwork-curator.git` (or update your git remote).
+  * Run the app with `python artwork_curator.py` instead of `python artwork_uploader.py`.
+
+---
+
 <p align="center">
   <img src="assets/banner.png" alt="Artwork Uploader for Plex" width="600">
 </p>
